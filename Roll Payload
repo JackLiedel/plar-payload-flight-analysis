@@ -1,0 +1,23 @@
+import pandas as pd
+import matplotlib.pyplot as plt
+
+df = pd.read_csv(
+    "flight_log_huntsville_4_24.txt",
+    sep=",",
+    low_memory=False
+)
+# Remove any whitespace from column names (VERY important)
+df.columns = df.columns.str.strip()
+
+print(df.columns)  # debug check
+
+# Now this should work
+t = (df["millis"] - df["millis"].iloc[0]) / 1000.0
+roll = df["roll_deg"]
+
+plt.plot(t, roll)
+plt.xlabel("Time (s)")
+plt.ylabel("Roll (deg)")
+plt.title("Roll vs Time")
+plt.grid()
+plt.show()

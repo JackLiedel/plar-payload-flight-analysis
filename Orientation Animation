@@ -1,0 +1,395 @@
+# File: payload_orientation_animation.py
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Iterable
+
+import matplotlib.dates as mdates
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from matplotlib.animation import FuncAnimation
+
+START_CLOCK_TIME = "13:12:06"
+INPUT_FILE = Path(__file__).resolve().parent / "flight_log_huntsville_4_24.txt"
+
+ROLL_COLOR = "#DCA848"
+PITCH_COLOR = "#6E8B3D"
+YAW_COLOR = "#4A6FA5"
+CYLINDER_COLOR = "#8A6F3B"
+MARKER_COLOR = "#C84B31"
+SEAM_COLOR = "#222222"
+GRAVITY_COLOR = "#3366CC"
+
+FRAME_STRIDE = 20
+PLAYBACK_SPEED = 50.0
+
+CYLINDER_RADIUS = 0.35
+CYLINDER_LENGTH = 2.0
+CYLINDER_RES_THETA = 40
+CYLINDER_RES_Z = 24
+
+SHOW_TRAILING_AXIS = True
+TRAIL_LENGTH = 20
+SHOW_SEAM_LINE = True
+SHOW_OFF_AXIS_MARKER = True
+SHOW_GRAVITY_VECTOR = True
+
+
+@dataclass(frozen=True)
+class CylinderMesh:
+    x: np.ndarray
+    y: np.ndarray
+    z: np.ndarray
+
+
+def load_attitude_data(file_path: Path) -> pd.DataFrame:
+    if not file_path.exists():
+        raise FileNotFoundError(
+            f"Input file not found:\n{file_path}\n\n"
+            "Put the data file in the same folder as this script or update INPUT_FILE."
+        )
+
+    df = pd.read_csv(file_path, low_memory=False)
+    df.columns = df.columns.str.strip()
+
+    required_columns = {"millis", "roll_deg", "pitch_deg", "yaw_deg"}
+    missing_columns = required_columns - set(df.columns)
+    if missing_columns:
+        missing = ", ".join(sorted(missing_columns))
+        raise ValueError(f"Missing required column(s): {missing}")
+
+    for column in ["millis", "roll_deg", "pitch_deg", "yaw_deg"]:
+        df[column] = pd.to_numeric(df[column], errors="coerce")
+
+    df = df.dropna(subset=["millis", "roll_deg", "pitch_deg", "yaw_deg"]).copy()
+
+    if df.empty:
+        raise ValueError("No valid attitude data found after cleaning.")
+
+    df = df.sort_values("millis").reset_index(drop=True)
+    return df
+
+
+def add_time_columns(df: pd.DataFrame, start_clock_time: str) -> pd.DataFrame:
+    first_millis = df["millis"].iloc[0]
+    df["time_s"] = (df["millis"] - first_millis) / 1000.0
+
+    base_time = datetime.strptime(start_clock_time, "%H:%M:%S")
+    df["clock_time"] = df["time_s"].apply(
+        lambda seconds: base_time + timedelta(seconds=float(seconds))
+    )
+    return df
+
+
+def downsample_for_animation(df: pd.DataFrame, frame_stride: int) -> pd.DataFrame:
+    if frame_stride <= 1:
+        return df.copy().reset_index(drop=True)
+    return df.iloc[::frame_stride].copy().reset_index(drop=True)
+
+
+def rotation_matrix_y(angle_rad: float) -> np.ndarray:
+    c = np.cos(angle_rad)
+    s = np.sin(angle_rad)
+    return np.array(
+        [
+            [c, 0.0, s],
+            [0.0, 1.0, 0.0],
+            [-s, 0.0, c],
+        ]
+    )
+
+
+def rotation_matrix_z(angle_rad: float) -> np.ndarray:
+    c = np.cos(angle_rad)
+    s = np.sin(angle_rad)
+    return np.array(
+        [
+            [c, -s, 0.0],
+            [s, c, 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+    )
+
+
+def pointing_rotation(pitch_deg: float, yaw_deg: float) -> np.ndarray:
+    pitch_rad = np.deg2rad(pitch_deg)
+    yaw_rad = np.deg2rad(yaw_deg)
+    return rotation_matrix_z(yaw_rad) @ rotation_matrix_y(pitch_rad)
+
+
+def roll_rotation_about_longitudinal_axis(roll_deg: float) -> np.ndarray:
+    roll_rad = np.deg2rad(roll_deg)
+    return rotation_matrix_z(roll_rad)
+
+
+def build_cylinder_mesh(radius: float, length: float, n_theta: int, n_z: int) -> CylinderMesh:
+    theta = np.linspace(0.0, 2.0 * np.pi, n_theta)
+    z = np.linspace(-length / 2.0, length / 2.0, n_z)
+    theta_grid, z_grid = np.meshgrid(theta, z)
+
+    x = radius * np.cos(theta_grid)
+    y = radius * np.sin(theta_grid)
+
+    return CylinderMesh(x=x, y=y, z=z_grid)
+
+
+def rotate_points(points: np.ndarray, rotation: np.ndarray) -> np.ndarray:
+    return rotation @ points
+
+
+def rotate_mesh(mesh: CylinderMesh, rotation: np.ndarray) -> CylinderMesh:
+    points = np.stack([mesh.x.ravel(), mesh.y.ravel(), mesh.z.ravel()], axis=0)
+    rotated = rotate_points(points, rotation)
+    return CylinderMesh(
+        x=rotated[0].reshape(mesh.x.shape),
+        y=rotated[1].reshape(mesh.y.shape),
+        z=rotated[2].reshape(mesh.z.shape),
+    )
+
+
+def set_equal_3d_axes(ax: plt.Axes, limit: float) -> None:
+    ax.set_xlim(-limit, limit)
+    ax.set_ylim(-limit, limit)
+    ax.set_zlim(-limit, limit)
+    ax.set_box_aspect((1.0, 1.0, 1.0))
+
+
+def build_animation(df: pd.DataFrame) -> FuncAnimation:
+    mesh = build_cylinder_mesh(
+        radius=CYLINDER_RADIUS,
+        length=CYLINDER_LENGTH,
+        n_theta=CYLINDER_RES_THETA,
+        n_z=CYLINDER_RES_Z,
+    )
+    frames_df = downsample_for_animation(df, FRAME_STRIDE)
+
+    pitch_0 = float(df["pitch_deg"].iloc[0])
+    yaw_0 = float(df["yaw_deg"].iloc[0])
+    roll_0 = float(df["roll_deg"].iloc[0])
+
+    pointing_ref = pointing_rotation(pitch_0, yaw_0)
+    pointing_ref_inv = pointing_ref.T
+
+    fig = plt.figure(figsize=(16, 8))
+    ax_3d = fig.add_subplot(1, 2, 1, projection="3d")
+    ax_ts = fig.add_subplot(1, 2, 2)
+
+    ax_ts.plot(df["clock_time"], df["roll_deg"], color=ROLL_COLOR, linewidth=1.0, label="Roll")
+    ax_ts.plot(df["clock_time"], df["pitch_deg"], color=PITCH_COLOR, linewidth=1.0, label="Pitch")
+    ax_ts.plot(df["clock_time"], df["yaw_deg"], color=YAW_COLOR, linewidth=1.0, label="Yaw")
+
+    time_cursor = ax_ts.axvline(df["clock_time"].iloc[0], color="black", linewidth=1.5, linestyle="--")
+    time_text = ax_ts.text(
+        0.02,
+        0.98,
+        "",
+        transform=ax_ts.transAxes,
+        ha="left",
+        va="top",
+        fontsize=10,
+        bbox={"boxstyle": "round", "facecolor": "white", "alpha": 0.85, "edgecolor": "0.7"},
+    )
+
+    ax_ts.set_title("P-R-Y Data vs Time")
+    ax_ts.set_xlabel("Universal Time")
+    ax_ts.set_ylabel("Angle (deg)")
+    ax_ts.grid(True, linewidth=0.5, alpha=0.5)
+    ax_ts.legend(loc="upper right")
+    ax_ts.set_xlim(df["clock_time"].iloc[0], df["clock_time"].iloc[-1])
+    ax_ts.xaxis.set_major_locator(mdates.SecondLocator(interval=60))
+    ax_ts.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M:%S"))
+
+    launch_num = mdates.date2num(df["clock_time"].iloc[0].to_pydatetime())
+
+    def utc_to_launch_seconds(x: Iterable[float]) -> np.ndarray:
+        x_arr = np.asarray(x, dtype=float)
+        return (x_arr - launch_num) * 86400.0
+
+    def launch_seconds_to_utc(x: Iterable[float]) -> np.ndarray:
+        x_arr = np.asarray(x, dtype=float)
+        return launch_num + (x_arr / 86400.0)
+
+    top_ax = ax_ts.secondary_xaxis("top", functions=(utc_to_launch_seconds, launch_seconds_to_utc))
+    top_ax.set_xlabel("Time Since Launch (s)")
+
+    max_time_s = float(df["time_s"].max())
+    tick_step = 60 if max_time_s > 300 else 30
+    top_ax.set_xticks(np.arange(0.0, max_time_s + tick_step, tick_step))
+
+    plot_limit = CYLINDER_LENGTH * 0.95
+    body_axis_length = CYLINDER_LENGTH * 0.75
+    gravity_length = CYLINDER_LENGTH * 0.9
+    trail_vectors: list[np.ndarray] = []
+
+    seam_z = np.linspace(-CYLINDER_LENGTH / 2.0, CYLINDER_LENGTH / 2.0, 60)
+    seam_local = np.vstack(
+        [
+            np.full_like(seam_z, CYLINDER_RADIUS),
+            np.zeros_like(seam_z),
+            seam_z,
+        ]
+    )
+
+    marker_local = np.array(
+        [
+            [0.8 * CYLINDER_RADIUS],
+            [0.0],
+            [0.48 * CYLINDER_LENGTH],
+        ]
+    )
+
+    def draw_reference_axes() -> None:
+        ax_3d.plot([-plot_limit, plot_limit], [0, 0], [0, 0], color="0.8", linewidth=1)
+        ax_3d.plot([0, 0], [-plot_limit, plot_limit], [0, 0], color="0.8", linewidth=1)
+        ax_3d.plot([0, 0], [0, 0], [-plot_limit, plot_limit], color="0.8", linewidth=1)
+        ax_3d.text(plot_limit, 0, 0, "X", fontsize=10)
+        ax_3d.text(0, plot_limit, 0, "Y", fontsize=10)
+        ax_3d.text(0, 0, plot_limit, "Z", fontsize=10)
+
+    def draw_gravity_vector() -> None:
+        if not SHOW_GRAVITY_VECTOR:
+            return
+        ax_3d.quiver(
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            -gravity_length,
+            color=GRAVITY_COLOR,
+            linewidth=2.0,
+            arrow_length_ratio=0.12,
+        )
+        ax_3d.text(0.0, 0.0, -gravity_length * 1.08, "g", color=GRAVITY_COLOR, fontsize=11)
+
+    def update(frame_index: int):
+        nonlocal trail_vectors
+
+        ax_3d.cla()
+        draw_reference_axes()
+        draw_gravity_vector()
+        set_equal_3d_axes(ax_3d, plot_limit)
+
+        row = frames_df.iloc[frame_index]
+
+        pointing_abs = pointing_rotation(
+            pitch_deg=float(row["pitch_deg"]),
+            yaw_deg=float(row["yaw_deg"]),
+        )
+        pointing_rel = pointing_abs @ pointing_ref_inv
+
+        roll_rel = roll_rotation_about_longitudinal_axis(float(row["roll_deg"]) - roll_0)
+
+        rotation = pointing_rel @ roll_rel
+
+        rotated_mesh = rotate_mesh(mesh, rotation)
+        ax_3d.plot_surface(
+            rotated_mesh.x,
+            rotated_mesh.y,
+            rotated_mesh.z,
+            rstride=1,
+            cstride=1,
+            color=CYLINDER_COLOR,
+            linewidth=0,
+            antialiased=True,
+            shade=True,
+            alpha=0.95,
+        )
+
+        body_axis_vector = pointing_rel @ np.array([0.0, 0.0, body_axis_length])
+        ax_3d.quiver(
+            0.0,
+            0.0,
+            0.0,
+            body_axis_vector[0],
+            body_axis_vector[1],
+            body_axis_vector[2],
+            color="black",
+            linewidth=2.0,
+            arrow_length_ratio=0.12,
+        )
+
+        if SHOW_SEAM_LINE:
+            seam_world = rotate_points(seam_local, rotation)
+            ax_3d.plot(
+                seam_world[0],
+                seam_world[1],
+                seam_world[2],
+                color=SEAM_COLOR,
+                linewidth=2.0,
+            )
+
+        if SHOW_OFF_AXIS_MARKER:
+            marker_world = rotate_points(marker_local, rotation)
+            ax_3d.scatter(
+                marker_world[0, 0],
+                marker_world[1, 0],
+                marker_world[2, 0],
+                s=60,
+                color=MARKER_COLOR,
+                depthshade=False,
+            )
+
+        if SHOW_TRAILING_AXIS:
+            trail_vectors.append(body_axis_vector.copy())
+            trail_vectors = trail_vectors[-TRAIL_LENGTH:]
+            for vec in trail_vectors:
+                ax_3d.plot(
+                    [0.0, vec[0]],
+                    [0.0, vec[1]],
+                    [0.0, vec[2]],
+                    color="0.35",
+                    linewidth=0.8,
+                    alpha=0.25,
+                )
+
+        ax_3d.set_title("Payload Orientation During Flight")
+        ax_3d.set_xlabel("X")
+        ax_3d.set_ylabel("Y")
+        ax_3d.set_zlabel("Z")
+        ax_3d.view_init(elev=20, azim=35)
+
+        current_time = row["clock_time"]
+        time_cursor.set_xdata([current_time, current_time])
+        time_text.set_text(
+            f"UTC: {current_time.strftime('%H:%M:%S')}\n"
+            f"t: {row['time_s']:.1f} s\n"
+            f"Roll: {row['roll_deg']:.1f}°\n"
+            f"Pitch: {row['pitch_deg']:.1f}°\n"
+            f"Yaw: {row['yaw_deg']:.1f}°"
+        )
+
+        return time_cursor, time_text
+
+    if len(frames_df) > 1:
+        dt_s = np.median(np.diff(frames_df["time_s"].to_numpy(dtype=float)))
+        frame_interval_ms = max(1, int((dt_s * 1000.0) / PLAYBACK_SPEED))
+    else:
+        frame_interval_ms = 50
+
+    fig.autofmt_xdate(rotation=0)
+    fig.tight_layout()
+
+    return FuncAnimation(
+        fig,
+        update,
+        frames=len(frames_df),
+        interval=frame_interval_ms,
+        blit=False,
+        repeat=True,
+    )
+
+
+def main() -> None:
+    df = load_attitude_data(INPUT_FILE)
+    df = add_time_columns(df, START_CLOCK_TIME)
+    animation = build_animation(df)
+    plt.show()
+
+
+if __name__ == "__main__":
+    main()

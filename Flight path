@@ -1,0 +1,64 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+
+FILE_PATH = "flight_log_huntsville_4_24.txt"
+
+# Load data
+df = pd.read_csv(FILE_PATH, header=None)
+
+# Rename columns based on your file structure
+df = df.rename(columns={
+    0: "timestamp",
+    3: "roll",
+    4: "pitch",
+    5: "yaw",
+    10: "altitude"
+})
+
+# Convert types
+df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+
+for col in ["roll", "pitch", "yaw", "altitude"]:
+    df[col] = pd.to_numeric(df[col], errors="coerce")
+
+# Drop bad rows
+df = df.dropna(subset=["timestamp", "roll", "pitch", "yaw", "altitude"])
+
+# Time (seconds from start)
+df["time_sec"] = (df["timestamp"] - df["timestamp"].iloc[0]).dt.total_seconds()
+
+# Convert angles to radians
+roll = np.deg2rad(df["roll"].values)
+pitch = np.deg2rad(df["pitch"].values)
+yaw = np.deg2rad(df["yaw"].values)
+alt = df["altitude"].values
+
+# --- Approximate 3D trajectory ---
+# Use yaw for horizontal direction and pitch for vertical inclination
+x = alt * np.cos(pitch) * np.cos(yaw)
+y = alt * np.cos(pitch) * np.sin(yaw)
+z = alt
+
+# --- Plot ---
+fig = plt.figure(figsize=(14, 10))
+ax = fig.add_subplot(111, projection='3d')
+
+# Trajectory
+ax.plot(x, y, z, label="Trajectory", linewidth=2)
+
+# Also plot attitude vs time (scaled for visibility)
+scale = np.max(alt) * 0.2
+
+ax.plot(df["time_sec"], roll * scale, alt, label="Roll vs Time")
+ax.plot(df["time_sec"], pitch * scale, alt, label="Pitch vs Time")
+ax.plot(df["time_sec"], yaw * scale, alt, label="Yaw vs Time")
+
+ax.set_xlabel("X (approx position)")
+ax.set_ylabel("Y / Attitude axis")
+ax.set_zlabel("Altitude")
+
+ax.set_title("Rocket 3D Trajectory + Attitude (Roll, Pitch, Yaw)")
+ax.legend()
+plt.tight_layout()
+plt.show()
