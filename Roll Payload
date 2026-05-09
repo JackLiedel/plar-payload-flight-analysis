@@ -1,23 +1,78 @@
-import pandas as pd
+# File: plot_roll_vs_time.py
+
+from pathlib import Path
+
 import matplotlib.pyplot as plt
+import pandas as pd
+from matplotlib.ticker import FuncFormatter
 
-df = pd.read_csv(
-    "flight_log_huntsville_4_24.txt",
-    sep=",",
-    low_memory=False
-)
-# Remove any whitespace from column names (VERY important)
-df.columns = df.columns.str.strip()
+INPUT_FILE = Path("flight_log_huntsville_4_24.txt")
+TIME_START_S = 95
+TIME_END_S = 500.0
 
-print(df.columns)  # debug check
 
-# Now this should work
-t = (df["millis"] - df["millis"].iloc[0]) / 1000.0
-roll = df["roll_deg"]
+def load_flight_data(file_path: Path) -> pd.DataFrame:
+    df = pd.read_csv(file_path, low_memory=False)
+    df.columns = df.columns.str.strip()
 
-plt.plot(t, roll)
-plt.xlabel("Time (s)")
-plt.ylabel("Roll (deg)")
-plt.title("Roll vs Time")
-plt.grid()
-plt.show()
+    required = {"TIME", "millis", "roll_deg"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"Missing required columns: {', '.join(sorted(missing))}")
+
+    df["TIME"] = pd.to_datetime(df["TIME"], errors="coerce")
+    df["millis"] = pd.to_numeric(df["millis"], errors="coerce")
+    df["roll_deg"] = pd.to_numeric(df["roll_deg"], errors="coerce")
+
+    df = df.dropna(subset=["TIME", "millis", "roll_deg"]).copy()
+    if df.empty:
+        raise ValueError("No valid rows after cleaning.")
+
+    df = df.sort_values("millis").reset_index(drop=True)
+    df["time_s"] = (df["millis"] - df["millis"].iloc[0]) / 1000.0
+    df.attrs["launch_time"] = df["TIME"].iloc[0]
+    return df
+
+
+def make_ut_formatter(launch_time: pd.Timestamp):
+    def _formatter(x: float, _: int) -> str:
+        ts = launch_time + pd.to_timedelta(x, unit="s")
+        return ts.strftime("%H:%M:%S")
+    return FuncFormatter(_formatter)
+
+
+def plot_roll_vs_time(df: pd.DataFrame, start_s: float, end_s: float) -> None:
+    df = df[(df["time_s"] >= start_s) & (df["time_s"] <= end_s)].copy()
+    if df.empty:
+        raise ValueError(f"No data in range {start_s} to {end_s} s.")
+
+    launch_time = df.attrs.get("launch_time")
+    if launch_time is None:
+        launch_time = df["TIME"].iloc[0]
+
+    fig, ax = plt.subplots(figsize=(14, 7))
+
+    ax.plot(df["time_s"], df["roll_deg"], color="black", linewidth=1.0, label="Roll (deg)")
+    ax.set_xlabel("Time Since Launch (s)")
+    ax.set_ylabel("Roll (deg)")
+    ax.set_title("Roll vs Time")
+    ax.set_xlim(start_s, end_s)
+    ax.grid(True, alpha=0.4)
+    ax.legend()
+
+    top_ax = ax.twiny()
+    top_ax.set_xlim(ax.get_xlim())
+    top_ax.xaxis.set_major_formatter(make_ut_formatter(launch_time))
+    top_ax.set_xlabel("Universal Time (HH:MM:SS)")
+
+    plt.tight_layout()
+    plt.show()
+
+
+def main() -> None:
+    df = load_flight_data(INPUT_FILE)
+    plot_roll_vs_time(df, TIME_START_S, TIME_END_S)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,183 @@
+# File: plot_roll_vs_ec.py
+
+from pathlib import Path
+
+import pandas as pd
+import matplotlib.pyplot as plt
+
+INPUT_FILE = Path(__file__).resolve().parent / "flight_log_huntsville_4_24.txt"
+TIME_START_S = 80.0
+TIME_END_S = 500.0
+
+ROLL_COLOR = "#DCA848"
+EC_COLOR = "#1F5AA6"
+
+
+def load_flight_data(file_path: Path) -> pd.DataFrame:
+    if not file_path.exists():
+        raise FileNotFoundError(
+            f"Input file not found:\n{file_path}\n\n"
+            "Put the data file in the same folder as this script or update INPUT_FILE."
+        )
+
+    df = pd.read_csv(file_path, low_memory=False)
+    df.columns = df.columns.str.strip()
+
+    required_columns = {"millis", "roll_deg", "ec"}
+    missing_columns = required_columns - set(df.columns)
+    if missing_columns:
+        missing = ", ".join(sorted(missing_columns))
+        raise ValueError(f"Missing required column(s): {missing}")
+
+    for column in ["millis", "roll_deg", "ec"]:
+        df[column] = pd.to_numeric(df[column], errors="coerce")
+
+    df = df.dropna(subset=["millis", "roll_deg", "ec"]).copy()
+
+    if df.empty:
+        raise ValueError("No valid roll/ec data found after cleaning.")
+
+    df = df.sort_values("millis").reset_index(drop=True)
+
+    first_millis = df["millis"].iloc[0]
+    df["time_s"] = (df["millis"] - first_millis) / 1000.0
+
+    return df
+
+
+def trim_time_window(df: pd.DataFrame, start_s: float, end_s: float) -> pd.DataFrame:
+    trimmed = df[(df["time_s"] >= start_s) & (df["time_s"] <= end_s)].copy().reset_index(drop=True)
+
+    if trimmed.empty:
+        raise ValueError(f"No data found in the requested window: {start_s} to {end_s} seconds.")
+
+    return trimmed
+
+
+def plot_roll_and_ec(df: pd.DataFrame, start_s: float, end_s: float) -> None:
+    fig, ax_roll = plt.subplots(figsize=(14, 7))
+    ax_ec = ax_roll.twinx()
+
+    roll_line = ax_roll.plot(
+        df["time_s"],
+        df["roll_deg"],
+        color=ROLL_COLOR,
+        linewidth=1.0,
+        label="Roll IMU (deg)",
+    )
+    ec_line = ax_ec.plot(
+        df["time_s"],
+        df["ec"],
+        color=EC_COLOR,
+        linewidth=1.0,
+        label="E.C. Sensor",
+    )
+PARACHUTE_DETACHMENT_S = 88.5
+MOTOR_ACTUATION_S = PARACHUTE_DETACHMENT_S +10
+
+def plot_roll_and_ec(df: pd.DataFrame, start_s: float, end_s: float) -> None:
+    fig, ax_roll = plt.subplots(figsize=(14, 7))
+    ax_ec = ax_roll.twinx()
+
+    roll_line = ax_roll.plot(
+        df["time_s"],
+        df["roll_deg"],
+        color=ROLL_COLOR,
+        linewidth=1.0,
+        label="Roll IMU (deg)",
+    )
+    ec_line = ax_ec.plot(
+        df["time_s"],
+        df["ec"],
+        color=EC_COLOR,
+        linewidth=1.0,
+        label="E.C. Sensor",
+    )
+
+    ax_roll.set_xlabel("Time Since Launch (s)")
+    ax_roll.set_ylabel("Roll IMU (deg)", color=ROLL_COLOR)
+    ax_ec.set_ylabel("E.C. Sensor Reading", color=EC_COLOR)
+
+    ax_roll.tick_params(axis="y", labelcolor=ROLL_COLOR)
+    ax_ec.tick_params(axis="y", labelcolor=EC_COLOR)
+
+    ax_roll.set_xlim(start_s, end_s)
+    ax_roll.grid(True, linewidth=0.5, alpha=0.5)
+
+    parachute_line = ax_roll.axvline(
+        x=PARACHUTE_DETACHMENT_S,
+        color="red",
+        linestyle="--",
+        linewidth=1.5,
+        label="Parachute Detachment (t=88.5 s)",
+    )
+
+    motor_line = ax_roll.axvline(
+        x=MOTOR_ACTUATION_S,
+        color="purple",
+        linestyle="--",
+        linewidth=1.5,
+        label="Motor Actuation Begins (t=98.5 s)",
+    )
+
+    y_min, y_max = ax_roll.get_ylim()
+    y_text = y_max - 0.05 * (y_max - y_min)
+
+    ax_roll.text(
+        PARACHUTE_DETACHMENT_S + 2,
+        y_text,
+        "",
+        color="red",
+        rotation=90,
+        va="top",
+        ha="left",
+    )
+
+    ax_roll.text(
+        MOTOR_ACTUATION_S + 2,
+        y_text,
+        "",
+        color="purple",
+        rotation=90,
+        va="top",
+        ha="left",
+    )
+
+    lines = roll_line + ec_line + [parachute_line, motor_line]
+    labels = [line.get_label() for line in lines]
+    ax_roll.legend(lines, labels, loc="upper right")
+
+    ax_roll.set_title(f"Roll IMU vs E.C. Sensor Readings ({start_s:.0f}s to {end_s:.0f}s, Raw Data)")
+
+    plt.tight_layout()
+    plt.show()
+    plt.close(fig)
+    ax_roll.set_xlabel("Time Since Launch (s)")
+    ax_roll.set_ylabel("Roll from Payload IMU (deg)", color=ROLL_COLOR)
+    ax_ec.set_ylabel("E.C. Sensor Reading", color=EC_COLOR)
+
+    ax_roll.tick_params(axis="y", labelcolor=ROLL_COLOR)
+    ax_ec.tick_params(axis="y", labelcolor=EC_COLOR)
+
+    ax_roll.set_xlim(start_s, end_s)
+    ax_roll.grid(True, linewidth=0.5, alpha=0.5)
+
+    lines = roll_line + ec_line
+    labels = [line.get_label() for line in lines]
+    ax_roll.legend(lines, labels, loc="upper right")
+
+    ax_roll.set_title(f"Roll IMU vs E.C. Sensor Readings ({start_s:.0f}s to {end_s:.0f}s, Raw Data)")
+
+    plt.tight_layout()
+    plt.show()
+    plt.close(fig)
+
+
+def main() -> None:
+    df = load_flight_data(INPUT_FILE)
+    df_window = trim_time_window(df, TIME_START_S, TIME_END_S)
+    plot_roll_and_ec(df_window, TIME_START_S, TIME_END_S)
+
+
+if __name__ == "__main__":
+    main()

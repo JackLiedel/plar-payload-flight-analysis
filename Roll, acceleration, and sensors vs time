@@ -1,0 +1,309 @@
+# File: plot_acceleration_and_sensor_data_one_plot.py
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+
+plt.rcParams.update({
+    "font.size": 14,
+    "axes.titlesize": 16,
+    "axes.labelsize": 14,
+    "xtick.labelsize": 12,
+    "ytick.labelsize": 12,
+    "legend.fontsize": 14,
+    "figure.titlesize": 16,
+})
+
+INPUT_FILE = Path(__file__).resolve().parent / "flight_log_huntsville_4_24.txt"
+
+TIME_START_S = 85.0
+TIME_END_S = 500.0
+
+PARACHUTE_DETACHMENT_S = 90
+MOTOR_ACTUATION_S = 100
+
+AZ_COLOR = "#2E8B57"
+EC_COLOR = "#B41F8F"
+PH_V_COLOR = "#2CA02C"
+NITRATE_V_COLOR = "#8B3FBF"
+ROLL_COLOR = "#C44E52"
+
+PARACHUTE_COLOR = "red"
+MOTOR_COLOR = "purple"
+
+FIG_WIDTH = 18
+FIG_HEIGHT = 8
+ACCEL_LINE_WIDTH = 0.3
+SENSOR_LINE_WIDTH = 0.9
+ROLL_LINE_WIDTH = 1.0
+MARKER_SIZE = 1
+SHOW_ACCEL_POINTS = True
+
+
+def load_flight_data(file_path: Path) -> pd.DataFrame:
+    if not file_path.exists():
+        raise FileNotFoundError(
+            f"Input file not found:\n{file_path}\n\n"
+            "Put the data file in the same folder as this script or update INPUT_FILE."
+        )
+
+    df = pd.read_csv(file_path, low_memory=False)
+    df.columns = df.columns.str.strip()
+
+    required_columns = {
+        "TIME",
+        "millis",
+        "az_G",
+        "ec",
+        "ph_v",
+        "nitrate_v",
+        "roll_deg",
+    }
+    missing_columns = required_columns - set(df.columns)
+    if missing_columns:
+        missing = ", ".join(sorted(missing_columns))
+        raise ValueError(f"Missing required column(s): {missing}")
+
+    df["TIME"] = pd.to_datetime(df["TIME"], errors="coerce")
+
+    numeric_columns = [
+        "millis",
+        "az_G",
+        "ec",
+        "ph_v",
+        "nitrate_v",
+        "roll_deg",
+    ]
+    for column in numeric_columns:
+        df[column] = pd.to_numeric(df[column], errors="coerce")
+
+    df = df.dropna(subset=["TIME", "millis"]).copy()
+    if df.empty:
+        raise ValueError("No valid data found after cleaning.")
+
+    df = df.sort_values("millis").reset_index(drop=True)
+
+    first_millis = df["millis"].iloc[0]
+    df["time_s"] = (df["millis"] - first_millis) / 1000.0
+
+    return df
+
+
+def trim_time_window(df: pd.DataFrame, start_s: float, end_s: float) -> pd.DataFrame:
+    trimmed = df[(df["time_s"] >= start_s) & (df["time_s"] <= end_s)].copy().reset_index(drop=True)
+    if trimmed.empty:
+        raise ValueError(f"No data found in the requested window: {start_s} to {end_s} seconds.")
+    return trimmed
+
+
+def plot_series(
+    ax: plt.Axes,
+    x: pd.Series,
+    y: pd.Series,
+    color: str,
+    label: str,
+    linewidth: float,
+    show_points: bool = False,
+    linestyle: str = "-",
+) -> Line2D:
+    valid = x.notna() & y.notna()
+    x_valid = x[valid]
+    y_valid = y[valid]
+
+    if x_valid.empty:
+        return Line2D([], [], color=color, linewidth=linewidth, linestyle=linestyle, label=label)
+
+    if show_points:
+        return ax.plot(
+            x_valid,
+            y_valid,
+            color=color,
+            linewidth=linewidth,
+            linestyle=linestyle,
+            marker=".",
+            markersize=MARKER_SIZE,
+            label=label,
+        )[0]
+
+    return ax.plot(
+        x_valid,
+        y_valid,
+        color=color,
+        linewidth=linewidth,
+        linestyle=linestyle,
+        label=label,
+    )[0]
+
+
+def style_axis(axis: plt.Axes, color: str, label: str, side: str) -> None:
+    axis.set_ylabel(label, color=color, fontsize=13)
+    axis.tick_params(axis="y", colors=color, labelsize=13)
+    axis.spines[side].set_color(color)
+
+
+def add_event_markers(ax: plt.Axes, start_s: float, end_s: float) -> list[Line2D]:
+    handles: list[Line2D] = []
+
+    if start_s <= PARACHUTE_DETACHMENT_S <= end_s:
+        ax.axvline(
+            x=PARACHUTE_DETACHMENT_S,
+            color=PARACHUTE_COLOR,
+            linestyle="--",
+            linewidth=2.0,
+        )
+        handles.append(
+            Line2D(
+                [0],
+                [0],
+                color=PARACHUTE_COLOR,
+                linestyle="--",
+                linewidth=1.0,
+                label=f"Parachute Detachment (t={PARACHUTE_DETACHMENT_S:.1f} s)",
+            )
+        )
+
+    if start_s <= MOTOR_ACTUATION_S <= end_s:
+        ax.axvline(
+            x=MOTOR_ACTUATION_S,
+            color=MOTOR_COLOR,
+            linestyle="--",
+            linewidth=2.0,
+        )
+        handles.append(
+            Line2D(
+                [0],
+                [0],
+                color=MOTOR_COLOR,
+                linestyle="--",
+                linewidth=1.0,
+                label=f"Motor Actuation Begins (t={MOTOR_ACTUATION_S:.1f} s)",
+            )
+        )
+
+    return handles
+
+UT_OFFSET_SECONDS = 0
+def add_ut_top_axis(ax: plt.Axes, df: pd.DataFrame) -> None:
+    ax_top = ax.twiny()
+    ax_top.set_xlim(ax.get_xlim())
+
+    x_min, x_max = ax.get_xlim()
+    bottom_ticks = [tick for tick in ax.get_xticks() if x_min <= tick <= x_max]
+
+    time_values = df["time_s"].to_numpy()
+    utc_values = df["TIME"].reset_index(drop=True) + pd.to_timedelta(UT_OFFSET_SECONDS, unit="s")
+
+    tick_labels: list[str] = []
+    for tick in bottom_ticks:
+        nearest_idx = int(np.abs(time_values - tick).argmin())
+        tick_labels.append(utc_values.iloc[nearest_idx].strftime("%H:%M:%S"))
+
+    ax_top.set_xticks(bottom_ticks)
+    ax_top.set_xticklabels(tick_labels)
+    ax_top.set_xlabel("Universal Time (UT)")
+
+
+def plot_sensor_data(df: pd.DataFrame, start_s: float, end_s: float) -> None:
+    fig, ax_az = plt.subplots(figsize=(FIG_WIDTH, FIG_HEIGHT))
+    fig.subplots_adjust(right=0.78, top=0.88)
+
+    ax_ec = ax_az.twinx()
+    ax_ph_v = ax_az.twinx()
+    ax_nitrate_v = ax_az.twinx()
+    ax_roll = ax_az.twinx()
+
+    ax_ph_v.spines["right"].set_position(("axes", 1.05))
+    ax_nitrate_v.spines["right"].set_position(("axes", 1.10))
+    ax_roll.spines["right"].set_position(("axes", 1.15))
+
+    az_handle = plot_series(
+        ax_az,
+        df["time_s"],
+        df["az_G"],
+        AZ_COLOR,
+        "az_G",
+        ACCEL_LINE_WIDTH,
+        show_points=SHOW_ACCEL_POINTS,
+    )
+
+    sensor_handles = [
+        plot_series(
+            ax_ec,
+            df["time_s"],
+            df["ec"],
+            EC_COLOR,
+            "E.C. Sensor",
+            SENSOR_LINE_WIDTH,
+        ),
+        plot_series(
+            ax_ph_v,
+            df["time_s"],
+            df["ph_v"],
+            PH_V_COLOR,
+            "pH Sensor Voltage (V)",
+            1.5 * SENSOR_LINE_WIDTH,
+            linestyle=":",
+        ),
+        plot_series(
+            ax_nitrate_v,
+            df["time_s"],
+            df["nitrate_v"],
+            NITRATE_V_COLOR,
+            "Nitrate Sensor Voltage (V)",
+            2 * SENSOR_LINE_WIDTH,
+            linestyle="--",
+        ),
+        plot_series(
+            ax_roll,
+            df["time_s"],
+            df["roll_deg"],
+            ROLL_COLOR,
+            "Roll (deg)",
+            ROLL_LINE_WIDTH,
+        ),
+    ]
+
+    event_handles = add_event_markers(ax_az, start_s, end_s)
+
+    ax_az.set_xlim(start_s, end_s)
+    ax_az.set_ylim(-2, 2)
+    ax_ec.set_ylim(-100, 1400)
+
+    ax_az.set_xlabel("Time Since Launch (s)", fontsize=18)
+    ax_az.set_title(
+        f"az_G, Roll, E.C., pH Voltage, and Nitrate Voltage ({start_s:.0f}s to {end_s:.0f}s)",
+        fontsize=18,
+    )
+    ax_az.grid(True, linewidth=0.5, alpha=0.4)
+    ax_az.tick_params(axis="x", labelsize=16)
+
+    style_axis(ax_az, AZ_COLOR, "Acceleration Z (G)", "left")
+    style_axis(ax_ec, EC_COLOR, "E.C. Sensor Reading (µS/cm)", "right")
+    style_axis(ax_ph_v, PH_V_COLOR, "pH Sensor Voltage (V)", "right")
+    style_axis(ax_nitrate_v, NITRATE_V_COLOR, "Nitrate Sensor Voltage (V)", "right")
+    style_axis(ax_roll, ROLL_COLOR, "Roll (deg)", "right")
+
+    add_ut_top_axis(ax_az, df)
+
+    ax_az.legend(
+        handles=[az_handle] + sensor_handles + event_handles,
+        loc="lower right",
+        fontsize=14,
+        frameon=True,
+    )
+
+    plt.show()
+    plt.close(fig)
+
+
+def main() -> None:
+    df = load_flight_data(INPUT_FILE)
+    df_window = trim_time_window(df, TIME_START_S, TIME_END_S)
+    plot_sensor_data(df_window, TIME_START_S, TIME_END_S)
+
+
+if __name__ == "__main__":
+    main()

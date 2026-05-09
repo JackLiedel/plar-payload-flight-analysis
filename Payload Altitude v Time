@@ -1,0 +1,130 @@
+from pathlib import Path
+
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+
+INPUT_FILE = Path(__file__).resolve().parent / "flight_log_huntsville_4_24 long.txt"
+
+GROUND_ELEVATION_FT = 805
+
+# These are seconds since the first data point in the log
+TIME_START_S = 6039
+LAUNCH_TIME_S = 6040 - 0.0151
+TIME_END_S = 6130
+
+ALTITUDE_COLOR = "#DCA848"
+
+
+def load_altitude_data(file_path: Path) -> pd.DataFrame:
+    if not file_path.exists():
+        raise FileNotFoundError(
+            f"Input file not found:\n{file_path}\n\n"
+            "Put the data file in the same folder as this script or update INPUT_FILE."
+        )
+
+    df = pd.read_csv(file_path, low_memory=False)
+    df.columns = df.columns.str.strip()
+
+    required_columns = {"TIME", "millis", "altitude_ft"}
+    missing_columns = required_columns - set(df.columns)
+
+    if missing_columns:
+        missing = ", ".join(sorted(missing_columns))
+        raise ValueError(f"Missing required column(s): {missing}")
+
+    df["TIME"] = pd.to_datetime(df["TIME"], errors="coerce")
+    df["millis"] = pd.to_numeric(df["millis"], errors="coerce")
+    df["altitude_ft"] = pd.to_numeric(df["altitude_ft"], errors="coerce")
+
+    df = df.dropna(subset=["TIME", "millis", "altitude_ft"]).copy()
+
+    if df.empty:
+        raise ValueError("No valid altitude data found after cleaning.")
+
+    df = df.sort_values("millis").reset_index(drop=True)
+
+    first_millis = df["millis"].iloc[0]
+
+    # Seconds since beginning of log
+    df["time_s"] = (df["millis"] - first_millis) / 1000.0
+
+    # Seconds since launch
+    df["time_since_launch"] = df["time_s"] - LAUNCH_TIME_S
+
+    # Altitude above ground level
+    df["altitude_agl_ft"] = df["altitude_ft"] - GROUND_ELEVATION_FT
+
+    return df
+
+
+def trim_time_window(df: pd.DataFrame, start_s: float, end_s: float) -> pd.DataFrame:
+    trimmed = df[
+        (df["time_s"] >= start_s)
+        & (df["time_s"] <= end_s)
+    ].copy().reset_index(drop=True)
+
+    if trimmed.empty:
+        raise ValueError(
+            f"No data found in the requested window: {start_s} to {end_s} seconds."
+        )
+
+    return trimmed
+
+
+def plot_altitude_vs_time(df: pd.DataFrame, start_s: float, end_s: float) -> None:
+    fig, ax = plt.subplots(figsize=(14, 7))
+
+    ax.plot(
+        df["time_since_launch"],
+        df["altitude_agl_ft"],
+        color=ALTITUDE_COLOR,
+        linewidth=1.2,
+        label="Payload Altitude AGL (ft)",
+    )
+
+    # Bottom axis: time since launch
+    x_min = start_s - LAUNCH_TIME_S
+    x_max = end_s - LAUNCH_TIME_S
+
+    ax.set_xlim(x_min, x_max)
+    ax.set_xlabel("Time Since Launch (s)")
+    ax.set_ylabel("Altitude AGL (ft)")
+    ax.set_title("Payload Altitude AGL vs Time")
+    ax.grid(True, linewidth=0.5, alpha=0.4)
+    ax.legend(loc="upper right")
+
+    # Find actual timestamp closest to launch
+    launch_index = df["time_since_launch"].abs().idxmin()
+    launch_timestamp = df.loc[launch_index, "TIME"]
+
+    # Top axis: real clock time
+    ax_top = ax.twiny()
+    ax_top.set_xlim(ax.get_xlim())
+
+    bottom_ticks = ax.get_xticks()
+    top_tick_labels = [
+        (launch_timestamp + pd.Timedelta(seconds=float(t))).strftime("%H:%M:%S")
+        for t in bottom_ticks
+    ]
+
+    ax_top.set_xticks(bottom_ticks)
+    ax_top.set_xticklabels(top_tick_labels)
+    ax_top.set_xlabel("Universal Time / Flight Log Time")
+
+    # Optional launch marker
+    ax.axvline(0, color="black", linestyle="--", linewidth=1.0, label="Launch")
+
+    plt.tight_layout()
+    plt.show()
+    plt.close(fig)
+
+
+def main() -> None:
+    df = load_altitude_data(INPUT_FILE)
+    df_window = trim_time_window(df, TIME_START_S, TIME_END_S)
+    plot_altitude_vs_time(df_window, TIME_START_S, TIME_END_S)
+
+
+if __name__ == "__main__":
+    main()

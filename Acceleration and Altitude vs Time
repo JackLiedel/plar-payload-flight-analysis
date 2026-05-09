@@ -1,0 +1,304 @@
+# File: plot_acceleration_and_altitude_vs_time.py
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+INPUT_FILE = Path(__file__).resolve().parent / "flight_log_huntsville_4_24 long.txt"
+
+GROUND_ELEVATION_FT = 805
+
+TIME_START_S = 0.0 -4
+TIME_END_S = 108.5 +10
+
+LAUNCH_TIME_S = 6040 - 0.0151
+EXTRACTION_ALTITUDE_FT = 230.0
+TOP_AXIS_TICK_STEP_S = 20.0
+
+AX_COLOR = "#DCA848"
+AY_COLOR = "#4A7BD0"
+AZ_COLOR = "#2E8B57"
+MAG_COLOR = "#111111"
+
+GROUND_COLOR = "#C03A2B"
+ASCENT_COLOR = "#DCA848"
+DESCENT_COLOR = "#2BC032"
+EXTRACTION_COLOR = "#2563EB"
+LANDED_COLOR = "#7A5DC7"
+UNKNOWN_ALTITUDE_COLOR = "#A0A0A0"
+
+FIG_WIDTH = 16
+FIG_HEIGHT = 8
+ACCEL_LINE_WIDTH = 1
+ALT_LINE_WIDTH = 1.4
+MARKER_SIZE = 1.5
+SHOW_ACCEL_POINTS = True
+
+STATE_COLUMN_CANDIDATES = [
+    "state",
+    "flight_state",
+    "flight phase",
+    "flight_phase",
+    "phase",
+    "mode",
+]
+
+
+def load_flight_data(file_path: Path) -> pd.DataFrame:
+    if not file_path.exists():
+        raise FileNotFoundError(
+            f"Input file not found:\n{file_path}\n\n"
+            "Put the data file in the same folder as this script or update INPUT_FILE."
+        )
+
+    df = pd.read_csv(file_path, low_memory=False)
+    df.columns = df.columns.str.strip()
+
+    required_columns = {"TIME", "millis", "ax_G", "ay_G", "az_G", "altitude_ft"}
+    missing_columns = required_columns - set(df.columns)
+    if missing_columns:
+        missing = ", ".join(sorted(missing_columns))
+        raise ValueError(f"Missing required column(s): {missing}")
+
+    df["TIME"] = pd.to_datetime(df["TIME"], errors="coerce")
+    numeric_columns = ["millis", "ax_G", "ay_G", "az_G", "altitude_ft"]
+
+    for column in numeric_columns:
+        df[column] = pd.to_numeric(df[column], errors="coerce")
+
+    df = df.dropna(subset=["TIME", *numeric_columns]).copy()
+    if df.empty:
+        raise ValueError("No valid flight data found after cleaning.")
+
+    df = df.sort_values("millis").reset_index(drop=True)
+
+    first_millis = df["millis"].iloc[0]
+    df["time_s"] = (df["millis"] - first_millis) / 1000.0
+    df["time_since_launch"] = df["time_s"] - LAUNCH_TIME_S
+
+    df["a_mag_G"] = np.sqrt(df["ax_G"] ** 2 + df["ay_G"] ** 2 + df["az_G"] ** 2)
+    df["altitude_agl_ft"] = df["altitude_ft"] - GROUND_ELEVATION_FT
+    df["plot_state"] = build_plot_state(df)
+
+    return df
+
+
+def build_plot_state(df: pd.DataFrame) -> pd.Series:
+    state_column = next((column for column in STATE_COLUMN_CANDIDATES if column in df.columns), None)
+
+    if state_column is None:
+        base_state = pd.Series(["Unknown"] * len(df), index=df.index, dtype="object")
+    else:
+        base_state = (
+            df[state_column]
+            .astype(str)
+            .str.strip()
+            .map(normalize_state)
+            .fillna("Unknown")
+        )
+
+    return apply_extraction_state(df, base_state)
+
+
+def normalize_state(value: str) -> str | None:
+    normalized = value.strip().lower()
+
+    state_map = {
+        "ground": "Ground",
+        "idle": "Ground",
+        "pad": "Ground",
+        "on ground": "Ground",
+        "prelaunch": "Ground",
+        "pre-launch": "Ground",
+        "launch pad": "Ground",
+        "ascent": "Ascent",
+        "ascending": "Ascent",
+        "boost": "Ascent",
+        "coast": "Ascent",
+        "up": "Ascent",
+        "upward": "Ascent",
+        "descent": "Descent",
+        "descending": "Descent",
+        "down": "Descent",
+        "downward": "Descent",
+        "recovery": "Descent",
+        "falling": "Descent",
+        "chute": "Descent",
+        "under chute": "Descent",
+        "under parachute": "Descent",
+        "landed": "Landed",
+        "landing": "Landed",
+        "touchdown": "Landed",
+        "postflight": "Landed",
+        "post-flight": "Landed",
+        "recovered": "Landed",
+    }
+
+    return state_map.get(normalized)
+
+
+def apply_extraction_state(df: pd.DataFrame, base_state: pd.Series) -> pd.Series:
+    plot_state = base_state.copy()
+
+    extraction_candidates = (
+        (plot_state == "Descent")
+        & (df["altitude_agl_ft"] <= EXTRACTION_ALTITUDE_FT)
+    )
+
+    if not extraction_candidates.any():
+        return plot_state
+
+    extraction_start_idx = int(extraction_candidates[extraction_candidates].index[0])
+
+    landed_after_start = plot_state.index[
+        (plot_state == "Landed") & (plot_state.index > extraction_start_idx)
+    ]
+
+    if len(landed_after_start) > 0:
+        extraction_end_idx = int(landed_after_start[0]) - 1
+    else:
+        extraction_end_idx = int(plot_state.index[-1])
+
+    if extraction_end_idx < extraction_start_idx:
+        return plot_state
+
+    plot_state.loc[extraction_start_idx:extraction_end_idx] = "Extraction"
+    return plot_state
+
+
+def trim_time_window(df: pd.DataFrame, start_s: float, end_s: float) -> pd.DataFrame:
+    trimmed = df[
+        (df["time_since_launch"] >= start_s)
+        & (df["time_since_launch"] <= end_s)
+    ].copy().reset_index(drop=True)
+
+    if trimmed.empty:
+        raise ValueError(
+            f"No data found in the requested launch-relative window: {start_s} to {end_s} seconds."
+        )
+
+    return trimmed
+
+
+def plot_series(ax: plt.Axes, x: pd.Series, y: pd.Series, color: str, label: str) -> None:
+    if SHOW_ACCEL_POINTS:
+        ax.plot(
+            x,
+            y,
+            color=color,
+            linewidth=ACCEL_LINE_WIDTH,
+            marker=".",
+            markersize=MARKER_SIZE,
+            label=label,
+        )
+    else:
+        ax.plot(
+            x,
+            y,
+            color=color,
+            linewidth=ACCEL_LINE_WIDTH,
+            label=label,
+        )
+
+
+def state_color(state: str) -> str:
+    color_map = {
+        "Ground": GROUND_COLOR,
+        "Ascent": ASCENT_COLOR,
+        "Descent": DESCENT_COLOR,
+        "Extraction": EXTRACTION_COLOR,
+        "Landed": LANDED_COLOR,
+        "Unknown": UNKNOWN_ALTITUDE_COLOR,
+    }
+    return color_map.get(state, UNKNOWN_ALTITUDE_COLOR)
+
+
+def plot_state_colored_altitude(ax: plt.Axes, df: pd.DataFrame) -> None:
+    if df.empty:
+        return
+
+    state_change_groups = (df["plot_state"] != df["plot_state"].shift()).cumsum()
+    labeled_states: set[str] = set()
+
+    for _, segment in df.groupby(state_change_groups, sort=False):
+        state = segment["plot_state"].iloc[0]
+        label = state if state not in labeled_states else "_nolegend_"
+        labeled_states.add(state)
+
+        ax.plot(
+            segment["time_since_launch"],
+            segment["altitude_agl_ft"],
+            color=state_color(state),
+            linewidth=ALT_LINE_WIDTH,
+            label=label,
+        )
+
+
+def build_time_ticks(start_s: float, end_s: float, step_s: float) -> np.ndarray:
+    ticks = np.arange(start_s, end_s + 1e-9, step_s)
+    return ticks[(ticks >= start_s) & (ticks <= end_s)]
+
+
+def plot_acceleration_and_altitude(df: pd.DataFrame, start_s: float, end_s: float) -> None:
+    fig, ax1 = plt.subplots(figsize=(FIG_WIDTH, FIG_HEIGHT))
+    ax2 = ax1.twinx()
+
+    x = df["time_since_launch"]
+
+    plot_series(ax1, x, df["ax_G"], AX_COLOR, "ax_G")
+    plot_series(ax1, x, df["ay_G"], AY_COLOR, "ay_G")
+    plot_series(ax1, x, df["az_G"], AZ_COLOR, "az_G")
+    plot_series(ax1, x, df["a_mag_G"], MAG_COLOR, "|a|")
+
+    plot_state_colored_altitude(ax2, df)
+
+    ax1.set_xlim(start_s, end_s)
+    ticks = build_time_ticks(start_s, end_s, TOP_AXIS_TICK_STEP_S)
+    ax1.set_xticks(ticks)
+
+    ax1.set_xlabel("Time Since Launch (s)")
+    ax1.set_ylabel("Acceleration (G)")
+    ax2.set_ylabel("Altitude AGL (ft)")
+    ax1.set_title(f"Acceleration and Altitude vs Time ({start_s:.1f}s to {end_s:.1f}s)")
+    ax1.grid(True, linewidth=0.5, alpha=0.4)
+
+    launch_index = df["time_since_launch"].abs().idxmin()
+    launch_timestamp = df.loc[launch_index, "TIME"]
+
+    ax_top = ax1.twiny()
+    ax_top.set_xlim(ax1.get_xlim())
+    ax_top.set_xticks(ticks)
+    ax_top.set_xticklabels(
+        [
+            (launch_timestamp + pd.Timedelta(seconds=float(t))).strftime("%H:%M:%S")
+            for t in ticks
+        ]
+    )
+    ax_top.set_xlabel("Universal Time / Flight Log Time")
+
+    ax1.axvline(0, color="black", linestyle="--", linewidth=1.0, label="Launch")
+
+    lines1, labels1 = ax1.get_legend_handles_labels()
+    lines2, labels2 = ax2.get_legend_handles_labels()
+    ax1.legend(
+        lines1 + lines2,
+        labels1 + labels2,
+        loc="upper right",
+        fontsize=14,
+)
+
+    plt.tight_layout()
+    plt.show()
+    plt.close(fig)
+
+
+def main() -> None:
+    df = load_flight_data(INPUT_FILE)
+    df_window = trim_time_window(df, TIME_START_S, TIME_END_S)
+    plot_acceleration_and_altitude(df_window, TIME_START_S, TIME_END_S)
+
+
+if __name__ == "__main__":
+    main()

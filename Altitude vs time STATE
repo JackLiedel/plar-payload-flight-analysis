@@ -1,0 +1,205 @@
+from pathlib import Path
+
+import pandas as pd
+import matplotlib.pyplot as plt
+
+INPUT_FILE = Path(__file__).resolve().parent / "flight_log_huntsville_4_24 long.txt"
+
+GROUND_ELEVATION_FT = 805
+
+# Seconds since launch
+TIME_START_S = -1
+TIME_END_S = 110
+
+LAUNCH_TIME_S = 6040 - 0.0151
+
+STATE_COLORS = {
+    "GROUND": "red",
+    "ASCENT": "goldenrod",
+    "DESCENT": "green",
+    "LANDED": "purple",
+}
+
+
+def load_altitude_data(file_path: Path) -> pd.DataFrame:
+    if not file_path.exists():
+        raise FileNotFoundError(
+            f"Input file not found:\n{file_path}\n\n"
+            "Put the data file in the same folder as this script or update INPUT_FILE."
+        )
+
+    df = pd.read_csv(file_path, low_memory=False)
+    df.columns = df.columns.str.strip()
+
+    required_columns = {"TIME", "millis", "altitude_ft", "state"}
+    missing_columns = required_columns - set(df.columns)
+    if missing_columns:
+        missing = ", ".join(sorted(missing_columns))
+        raise ValueError(f"Missing required column(s): {missing}")
+
+    df["TIME"] = pd.to_datetime(df["TIME"], errors="coerce")
+    df["millis"] = pd.to_numeric(df["millis"], errors="coerce")
+    df["altitude_ft"] = pd.to_numeric(df["altitude_ft"], errors="coerce")
+    df["state"] = df["state"].astype(str).str.strip().str.upper()
+
+    df = df.dropna(subset=["TIME", "millis", "altitude_ft"]).copy()
+
+    if df.empty:
+        raise ValueError("No valid altitude data found after cleaning.")
+
+    df = df.sort_values("millis").reset_index(drop=True)
+
+    first_millis = df["millis"].iloc[0]
+
+    # Seconds since beginning of log
+    df["time_s"] = (df["millis"] - first_millis) / 1000.0
+
+    # Seconds since launch
+    df["time_since_launch"] = df["time_s"] - LAUNCH_TIME_S
+
+    # Altitude above ground level
+    df["altitude_agl_ft"] = df["altitude_ft"] - GROUND_ELEVATION_FT
+
+    return df
+
+
+def trim_time_window(df: pd.DataFrame) -> pd.DataFrame:
+    trimmed = df[
+        (df["time_since_launch"] >= TIME_START_S)
+        & (df["time_since_launch"] <= TIME_END_S)
+    ].copy().reset_index(drop=True)
+
+    if trimmed.empty:
+        raise ValueError(
+            f"No data found between {TIME_START_S} and {TIME_END_S} seconds since launch."
+        )
+
+    return trimmed
+
+
+def add_top_time_axis(ax, df: pd.DataFrame) -> None:
+    launch_index = df["time_since_launch"].abs().idxmin()
+    launch_timestamp = df.loc[launch_index, "TIME"]
+
+    ax_top = ax.twiny()
+    ax_top.set_xlim(ax.get_xlim())
+
+    bottom_ticks = ax.get_xticks()
+    top_tick_labels = [
+        (launch_timestamp + pd.Timedelta(seconds=float(t))).strftime("%H:%M:%S")
+        for t in bottom_ticks
+    ]
+
+    ax_top.set_xticks(bottom_ticks)
+    ax_top.set_xticklabels(top_tick_labels)
+    ax_top.set_xlabel("Universal Time / Flight Log Time", fontsize=16)
+    ax_top.tick_params(axis='x', labelsize=14)
+
+
+def plot_state_colored_altitude(df: pd.DataFrame) -> None:
+    fig, ax = plt.subplots(figsize=(14, 7))
+
+    # Find first LANDED point in the trimmed data
+    landed_indices = df.index[df["state"] == "LANDED"]
+
+    if len(landed_indices) > 0:
+        first_landed_index = landed_indices[0]
+        df_before_landed = df.loc[: first_landed_index - 1].copy()
+        df_after_landed = df.loc[first_landed_index:].copy()
+    else:
+        df_before_landed = df.copy()
+        df_after_landed = pd.DataFrame()
+
+    # Plot raw data before landing, colored by actual state chunks
+    if not df_before_landed.empty:
+        state_chunk_id = (
+            df_before_landed["state"] != df_before_landed["state"].shift()
+        ).cumsum()
+
+        for _, group in df_before_landed.groupby(state_chunk_id):
+            state = group["state"].iloc[0]
+            color = STATE_COLORS.get(state, "black")
+
+            ax.plot(
+                group["time_since_launch"],
+                group["altitude_agl_ft"],
+                color=color,
+                linewidth=1.5,
+                label=state,
+            )
+
+    # Plot raw altimeter data after first LANDED point in purple
+    # This does NOT flatten or modify the altitude data.
+    if not df_after_landed.empty:
+        ax.plot(
+            df_after_landed["time_since_launch"],
+            df_after_landed["altitude_agl_ft"],
+            color=STATE_COLORS["LANDED"],
+            linewidth=1.5,
+            label="LANDED",
+        )
+
+    ax.axvline(
+        0,
+        color="black",
+        linestyle="--",
+        linewidth=1.0,
+        label="Launch",
+    )
+
+    ax.set_xlim(TIME_START_S, TIME_END_S)
+    ax.set_ylim(-100, df["altitude_agl_ft"].max() + 300)
+
+    ax.set_xlabel("Time Since Launch (s)", fontsize=16)
+    ax.set_ylabel("Altitude AGL (ft)", fontsize=16)
+    ax.set_title(
+        "Payload Altitude AGL vs Time Colored by Flight State",
+        fontsize=20,
+        fontweight="bold"
+    )
+    ax.tick_params(axis='both', labelsize=14)
+    ax.grid(True, linewidth=0.5, alpha=0.4)
+
+    from matplotlib.lines import Line2D
+
+    state_legend_elements = [
+        Line2D([0], [0], color="red", lw=3, label="GROUND"),
+        Line2D([0], [0], color="goldenrod", lw=3, label="ASCENT"),
+        Line2D([0], [0], color="green", lw=3, label="DESCENT"),
+        Line2D([0], [0], color="purple", lw=3, label="LANDED"),
+        Line2D([0], [0], color="black", lw=2, linestyle="--", label="Launch"),
+    ]
+
+    ax.legend(
+        handles=state_legend_elements,
+        loc="upper right",
+        fontsize=14,
+        title="Flight States",
+        title_fontsize=16
+    )
+
+    add_top_time_axis(ax, df)
+
+    plt.tight_layout()
+    plt.show()
+    plt.close(fig)
+
+
+def main() -> None:
+    df = load_altitude_data(INPUT_FILE)
+    df_window = trim_time_window(df)
+
+    print(
+        "Plotted time range since launch:",
+        f"{df_window['time_since_launch'].min():.2f} s to",
+        f"{df_window['time_since_launch'].max():.2f} s",
+    )
+
+    print("\nState counts in plotted window:")
+    print(df_window["state"].value_counts())
+
+    plot_state_colored_altitude(df_window)
+
+
+if __name__ == "__main__":
+    main()

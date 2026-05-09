@@ -1,0 +1,90 @@
+#This plot has a =0 for no launch indicating that gravity is completely take out of the picture
+from pathlib import Path
+
+import pandas as pd
+import matplotlib.pyplot as plt
+
+INPUT_FILE = Path(__file__).resolve().parent / "flight_log_huntsville_4_24 long.txt"
+
+LAUNCH_TIME_S = 6040 - 0.0401
+TIME_START_S = -0.1
+TIME_END_S = 2.3
+
+ACCEL_COLOR = "#DCA848"
+
+
+def load_accel_data(file_path: Path) -> pd.DataFrame:
+    if not file_path.exists():
+        raise FileNotFoundError(f"Input file not found:\n{file_path}")
+
+    df = pd.read_csv(file_path, low_memory=False)
+    df.columns = df.columns.str.strip()
+
+    required_columns = {"millis", "ax_G", "ay_G", "az_G"}
+    missing_columns = required_columns - set(df.columns)
+    if missing_columns:
+        raise ValueError(f"Missing required column(s): {missing_columns}")
+
+    for col in ["millis", "ax_G", "ay_G", "az_G"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df = df.dropna(subset=["millis", "ax_G", "ay_G", "az_G"]).copy()
+    df = df.sort_values("millis").reset_index(drop=True)
+
+    first_millis = df["millis"].iloc[0]
+    df["time_s"] = (df["millis"] - first_millis) / 1000.0
+    df["time_since_launch_s"] = df["time_s"] - LAUNCH_TIME_S
+
+    # Total acceleration magnitude in Gs
+    df["accel_total_G"] = (
+        df["ax_G"] ** 2 + df["ay_G"] ** 2 + df["az_G"] ** 2
+    ) ** 0.5 -1
+
+    return df
+
+
+def trim_launch_window(df: pd.DataFrame) -> pd.DataFrame:
+    trimmed = df[
+        (df["time_since_launch_s"] >= TIME_START_S)
+        & (df["time_since_launch_s"] <= TIME_END_S)
+    ].copy()
+
+    if trimmed.empty:
+        raise ValueError("No acceleration data found in the selected launch window.")
+
+    return trimmed
+
+
+def plot_acceleration(df: pd.DataFrame) -> None:
+    fig, ax = plt.subplots(figsize=(14, 7))
+
+    ax.plot(
+        df["time_since_launch_s"],
+        df["accel_total_G"],
+        color=ACCEL_COLOR,
+        linewidth=1.2,
+        label="Total Acceleration Magnitude",
+    )
+
+    ax.axvline(0, color="black", linestyle="--", linewidth=1.0, label="Launch")
+    ax.set_xlim(TIME_START_S, TIME_END_S)
+
+    ax.set_xlabel("Time Since Launch (s)")
+    ax.set_ylabel("Acceleration (G)")
+    ax.set_title("Motor Thrust Acceleration vs Time")
+    ax.grid(True, linewidth=0.5, alpha=0.4)
+    ax.legend(loc="upper right")
+
+    plt.tight_layout()
+    plt.show()
+    plt.close(fig)
+
+
+def main() -> None:
+    df = load_accel_data(INPUT_FILE)
+    df_window = trim_launch_window(df)
+    plot_acceleration(df_window)
+
+
+if __name__ == "__main__":
+    main()

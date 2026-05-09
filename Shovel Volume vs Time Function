@@ -1,0 +1,485 @@
+# File: plot_soil_volume_and_ratio_vs_time.py
+
+import matplotlib
+matplotlib.use("TkAgg")
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+# -----------------------
+# Parameters (same model)
+# -----------------------
+x0 = 0.0
+min_distance_from_small_leg_to_shovel_tip_middle = 0.5 + 8.50
+height = 0.1039 * min_distance_from_small_leg_to_shovel_tip_middle
+y0 = 1.9 + height
+
+r = 1.9
+R_Shovel = 4.09
+
+t_end = 5 * 60
+t = np.linspace(0.0, t_end, 2000)
+
+T_1 = np.deg2rad(15.0)
+T_2 = np.deg2rad(160.0)
+
+L1 = 1.9
+L2 = 2.85
+a1 = np.deg2rad(-180.0 + 42.71)
+a2 = np.deg2rad(-68.2)
+
+y_level = 0.0
+
+soil_density = 1600.0
+gravity = 9.81
+passive_earth_coefficient = 0.573
+dynamic_earth_coefficient = 0.625
+earth_friction_coefficient = 0.5
+shovel_width = 0.0254
+shovel_length = 0.0762
+
+WATER_VOLUME_ML = 100.0
+
+FIG_WIDTH = 14
+FIG_HEIGHT = 8
+
+DISPLAY_COLOR = "#FFFFFF"
+LIVE_PASS_COLOR = "#DCA848"
+PASS_END_COLOR = "#C03A2B"
+RATIO_COLOR = "#FFFFFF"
+LIVE_RATIO_COLOR = "#8B3FBF"
+FIT_COLOR = "#111111"
+
+SHOW_LIVE_PASS_CURVE = True
+SHOW_PASS_END_MARKERS = True
+FIT_DEGREE = 1
+FIT_LINE_WIDTH = 2.2
+
+
+def area_unique_under_curve(x_seg: np.ndarray, y_seg_rel: np.ndarray) -> float:
+    xs = np.asarray(x_seg)
+    depth = np.maximum(0.0, -np.asarray(y_seg_rel))
+
+    if len(xs) < 2:
+        return 0.0
+
+    order = np.argsort(xs)
+    xs = xs[order]
+    depth = depth[order]
+
+    tol = 1e-4
+    x_unique: list[float] = []
+    d_unique: list[float] = []
+
+    k = 0
+    while k < len(xs):
+        xk = xs[k]
+        dk = depth[k]
+        k2 = k + 1
+
+        while k2 < len(xs) and abs(xs[k2] - xk) <= tol:
+            dk = max(dk, depth[k2])
+            k2 += 1
+
+        x_unique.append(float(xk))
+        d_unique.append(float(dk))
+        k = k2
+
+    x_unique_arr = np.array(x_unique)
+    d_unique_arr = np.array(d_unique)
+
+    if len(x_unique_arr) < 2:
+        return 0.0
+
+    return float(np.trapezoid(d_unique_arr, x_unique_arr))
+
+
+def compute_motion() -> dict[str, np.ndarray]:
+    x1 = r * np.cos(0.628 * t + T_1)
+    y1 = r * np.sin(0.628 * t + T_1)
+
+    phase2 = 0.628 * t - (0.628 * t / 100.0) + T_2
+    x2 = R_Shovel * np.cos(phase2)
+    y2 = R_Shovel * np.sin(phase2)
+
+    s_tip_x = x1 + x2
+    s_tip_y = y1 + y2
+
+    tip_to_center_distance = np.sqrt(s_tip_x**2 + s_tip_y**2) * 0.0254
+
+    rotation_period = 2.0 * np.pi / 0.628
+    dt_per_index = t[1] - t[0]
+    index_offset = int(round(rotation_period / dt_per_index))
+
+    shovel_digging_depth = np.zeros_like(tip_to_center_distance)
+    for i in range(index_offset, len(tip_to_center_distance)):
+        shovel_digging_depth[i] = (
+            tip_to_center_distance[i] - tip_to_center_distance[i - index_offset]
+        )
+
+    x_world = x0 + s_tip_x
+    y_world = y0 + s_tip_y
+
+    y_rel_ground = y_world - y_level
+    depth_meters = (-y_rel_ground) * 0.0254
+
+    front_pressure = (
+        passive_earth_coefficient
+        * soil_density
+        * gravity
+        * depth_meters
+        * (shovel_digging_depth * shovel_width)
+    )
+    bottom_pressure = (
+        0.5
+        * dynamic_earth_coefficient
+        * gravity
+        * depth_meters
+        * soil_density
+        * (shovel_width * shovel_length)
+    )
+    side_pressure = (
+        0.5
+        * soil_density
+        * gravity
+        * dynamic_earth_coefficient
+        * depth_meters
+        * (shovel_length * depth_meters)
+    )
+    net_frictional = earth_friction_coefficient * (bottom_pressure + 2.0 * side_pressure)
+    net_tangential = net_frictional + front_pressure
+    torque_pass = net_tangential * tip_to_center_distance
+
+    return {
+        "X": x_world,
+        "Y": y_world,
+        "Yg": y_rel_ground,
+        "torque_pass": torque_pass,
+    }
+
+
+def detect_passes(y_rel_ground: np.ndarray) -> list[tuple[int, int]]:
+    down_idx = np.where((y_rel_ground[:-1] > 0.0) & (y_rel_ground[1:] <= 0.0))[0]
+    up_idx = np.where((y_rel_ground[:-1] <= 0.0) & (y_rel_ground[1:] > 0.0))[0]
+
+    passes: list[tuple[int, int]] = []
+    j = 0
+
+    for d in down_idx:
+        while j < len(up_idx) and up_idx[j] <= d:
+            j += 1
+        if j < len(up_idx):
+            passes.append((int(d + 1), int(up_idx[j])))
+            j += 1
+
+    return passes
+
+
+def compute_volume_series(
+    x_world: np.ndarray,
+    y_rel_ground: np.ndarray,
+    torque_pass: np.ndarray,
+    passes: list[tuple[int, int]],
+) -> dict[str, np.ndarray]:
+    area_pass = np.zeros_like(t)
+    pass_number = np.full_like(t, -1, dtype=int)
+
+    for p, (a, b) in enumerate(passes):
+        for i in range(a, b + 1):
+            area_pass[i] = 16.39 * area_unique_under_curve(
+                x_world[a:i + 1],
+                y_rel_ground[a:i + 1],
+            )
+            pass_number[i] = p
+
+    final_area_per_pass = []
+    final_torque_per_pass = []
+
+    for a, b in passes:
+        final_area_per_pass.append(
+            16.39 * area_unique_under_curve(x_world[a:b + 1], y_rel_ground[a:b + 1])
+        )
+        final_torque_per_pass.append(float(np.max(torque_pass[a:b + 1])))
+
+    final_area_per_pass_arr = np.array(final_area_per_pass, dtype=float)
+    final_torque_per_pass_arr = np.array(final_torque_per_pass, dtype=float)
+    pass_end_idx = np.array([b for a, b in passes], dtype=int) if passes else np.array([], dtype=int)
+
+    displayed_volume = np.zeros_like(t)
+
+    for i in range(len(t)):
+        if pass_number[i] != -1:
+            displayed_volume[i] = area_pass[i]
+        else:
+            if len(pass_end_idx) == 0:
+                displayed_volume[i] = 0.0
+            else:
+                k = np.searchsorted(pass_end_idx, i, side="right") - 1
+                if k >= 0:
+                    displayed_volume[i] = final_area_per_pass_arr[k]
+                else:
+                    displayed_volume[i] = 0.0
+
+    return {
+        "area_pass": area_pass,
+        "displayed_volume": displayed_volume,
+        "pass_number": pass_number,
+        "final_area_per_pass": final_area_per_pass_arr,
+        "final_torque_per_pass": final_torque_per_pass_arr,
+        "pass_end_idx": pass_end_idx,
+    }
+
+
+def compute_ratio_series(displayed_volume: np.ndarray, area_pass: np.ndarray) -> dict[str, np.ndarray]:
+    if WATER_VOLUME_ML <= 0:
+        raise ValueError("WATER_VOLUME_ML must be > 0.")
+
+    return {
+        "displayed_ratio": displayed_volume / WATER_VOLUME_ML,
+        "live_ratio": area_pass / WATER_VOLUME_ML,
+    }
+
+
+def fit_cubic_curve(x_points: np.ndarray, y_points: np.ndarray, requested_degree: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, int] | None:
+    if len(x_points) < 2:
+        return None
+
+    fit_degree = min(requested_degree, len(x_points) - 1)
+    coefficients = np.polyfit(x_points, y_points, fit_degree)
+
+    x_fit = np.linspace(float(x_points.min()), float(x_points.max()), 400)
+    y_fit = np.polyval(coefficients, x_fit)
+
+    return x_fit, y_fit, coefficients, fit_degree
+
+
+def format_polynomial_equation(coefficients: np.ndarray) -> str:
+    degree = len(coefficients) - 1
+    terms: list[str] = []
+
+    for index, coefficient in enumerate(coefficients):
+        power = degree - index
+        coeff_text = f"{coefficient:.6g}"
+
+        if power == 0:
+            terms.append(coeff_text)
+        elif power == 1:
+            terms.append(f"{coeff_text}*t")
+        else:
+            terms.append(f"{coeff_text}*t^{power}")
+
+    return " + ".join(terms).replace("+ -", "- ")
+
+
+def print_summary(
+    passes: list[tuple[int, int]],
+    final_area_per_pass: np.ndarray,
+    final_torque_per_pass: np.ndarray,
+    displayed_volume: np.ndarray,
+    displayed_ratio: np.ndarray,
+    volume_fit: tuple[np.ndarray, np.ndarray, np.ndarray, int] | None,
+    ratio_fit: tuple[np.ndarray, np.ndarray, np.ndarray, int] | None,
+) -> None:
+    print("Pass summary (same soil volume quantity shown in the animation text):")
+    if len(passes) == 0:
+        print("  No complete passes detected.")
+    else:
+        for p, (a, b) in enumerate(passes):
+            print(
+                f"  Pass {p + 1}: "
+                f"start t={t[a]:.2f}s, "
+                f"end t={t[b]:.2f}s, "
+                f"soil volume={final_area_per_pass[p]:.3f} mL, "
+                f"max torque={final_torque_per_pass[p]:.3f} Nm, "
+                f"soil:water ratio={final_area_per_pass[p] / WATER_VOLUME_ML:.3f}"
+            )
+
+    max_volume_index = int(np.argmax(displayed_volume))
+    max_ratio_index = int(np.argmax(displayed_ratio))
+
+    print(f"\nMaximum displayed soil volume: {displayed_volume[max_volume_index]:.3f} mL at t={t[max_volume_index]:.2f} s")
+    print(f"Maximum displayed soil:water ratio: {displayed_ratio[max_ratio_index]:.3f} at t={t[max_ratio_index]:.2f} s")
+    print(f"Water volume held constant: {WATER_VOLUME_ML:.1f} mL")
+
+    print("\nBest-fit polynomial equations for completed-pass dots:")
+    if volume_fit is not None:
+        _, _, volume_coefficients, volume_degree = volume_fit
+        print(f"  Soil volume fit (degree {volume_degree}):")
+        print(f"  V(t) = {format_polynomial_equation(volume_coefficients)}")
+    else:
+        print("  Soil volume fit: not enough completed-pass points.")
+
+    if ratio_fit is not None:
+        _, _, ratio_coefficients, ratio_degree = ratio_fit
+        print(f"\n  Soil:water ratio fit (degree {ratio_degree}):")
+        print(f"  R(t) = {format_polynomial_equation(ratio_coefficients)}")
+    else:
+        print("\n  Soil:water ratio fit: not enough completed-pass points.")
+
+
+def plot_soil_volume_and_ratio_vs_time(
+    displayed_volume: np.ndarray,
+    area_pass: np.ndarray,
+    displayed_ratio: np.ndarray,
+    live_ratio: np.ndarray,
+    pass_end_idx: np.ndarray,
+    final_area_per_pass: np.ndarray,
+) -> None:
+    fig, (ax_volume, ax_ratio) = plt.subplots(
+        2,
+        1,
+        figsize=(FIG_WIDTH, FIG_HEIGHT),
+        sharex=True,
+        gridspec_kw={"height_ratios": [1.2, 1.0]},
+    )
+
+    pass_end_times = t[pass_end_idx] if len(pass_end_idx) > 0 else np.array([], dtype=float)
+    pass_end_ratios = final_area_per_pass / WATER_VOLUME_ML if len(final_area_per_pass) > 0 else np.array([], dtype=float)
+
+    volume_fit = fit_cubic_curve(pass_end_times, final_area_per_pass, FIT_DEGREE)
+    ratio_fit = fit_cubic_curve(pass_end_times, pass_end_ratios, FIT_DEGREE)
+
+    volume_handles = []
+    ratio_handles = []
+
+    display_line = ax_volume.plot(
+        t,
+        displayed_volume,
+        color=DISPLAY_COLOR,
+        linewidth=2.0,
+        label=" ",
+    )[0]
+    volume_handles.append(display_line)
+
+    if SHOW_LIVE_PASS_CURVE:
+        live_line = ax_volume.plot(
+            t,
+            area_pass,
+            color=LIVE_PASS_COLOR,
+            linewidth=1.3,
+            linestyle="--",
+            label="Live soil volume in active pass",
+        )[0]
+        volume_handles.append(live_line)
+
+    if SHOW_PASS_END_MARKERS and len(pass_end_idx) > 0:
+        end_points_volume = ax_volume.scatter(
+            pass_end_times,
+            final_area_per_pass,
+            color=PASS_END_COLOR,
+            s=36,
+            zorder=5,
+            label="Completed pass",
+        )
+        volume_handles.append(end_points_volume)
+
+    if volume_fit is not None:
+        x_fit_volume, y_fit_volume, _, fit_degree_used = volume_fit
+        fit_line_volume = ax_volume.plot(
+            x_fit_volume,
+            y_fit_volume,
+            color=FIT_COLOR,
+            linewidth=FIT_LINE_WIDTH,
+            linestyle="-",
+            label=f"Best-fit polynomial (deg {fit_degree_used})",
+        )[0]
+        volume_handles.append(fit_line_volume)
+
+    ratio_line = ax_ratio.plot(
+        t,
+        displayed_ratio,
+        color=RATIO_COLOR,
+        linewidth=2.0,
+        label=" ",
+    )[0]
+    ratio_handles.append(ratio_line)
+
+    if SHOW_LIVE_PASS_CURVE:
+        live_ratio_line = ax_ratio.plot(
+            t,
+            live_ratio,
+            color=LIVE_RATIO_COLOR,
+            linewidth=1.3,
+            linestyle="--",
+            label="Live soil:water ratio in active pass",
+        )[0]
+        ratio_handles.append(live_ratio_line)
+
+    if SHOW_PASS_END_MARKERS and len(pass_end_idx) > 0:
+        end_points_ratio = ax_ratio.scatter(
+            pass_end_times,
+            pass_end_ratios,
+            color=PASS_END_COLOR,
+            s=36,
+            zorder=5,
+            label="Completed pass",
+        )
+        ratio_handles.append(end_points_ratio)
+
+    if ratio_fit is not None:
+        x_fit_ratio, y_fit_ratio, _, fit_degree_used = ratio_fit
+        fit_line_ratio = ax_ratio.plot(
+            x_fit_ratio,
+            y_fit_ratio,
+            color=FIT_COLOR,
+            linewidth=FIT_LINE_WIDTH,
+            linestyle="-",
+            label=f"Best-fit polynomial (deg {fit_degree_used})",
+        )[0]
+        ratio_handles.append(fit_line_ratio)
+
+    ax_volume.set_ylabel("Soil volume (mL)")
+    ax_volume.set_title("Soil Volume and Soil:Water Ratio vs Time")
+    ax_volume.grid(True, linewidth=0.5, alpha=0.4)
+    ax_volume.legend(handles=volume_handles, loc="upper left")
+
+    ax_ratio.set_xlabel("Time (s)")
+    ax_ratio.set_ylabel("Soil:Water ratio")
+    ax_ratio.grid(True, linewidth=0.5, alpha=0.4)
+    ax_ratio.legend(handles=ratio_handles, loc="upper left")
+
+    plt.tight_layout()
+    plt.show()
+    plt.close(fig)
+
+    return volume_fit, ratio_fit
+
+
+def main() -> None:
+    motion = compute_motion()
+    passes = detect_passes(motion["Yg"])
+
+    volume_data = compute_volume_series(
+        x_world=motion["X"],
+        y_rel_ground=motion["Yg"],
+        torque_pass=motion["torque_pass"],
+        passes=passes,
+    )
+
+    ratio_data = compute_ratio_series(
+        displayed_volume=volume_data["displayed_volume"],
+        area_pass=volume_data["area_pass"],
+    )
+
+    volume_fit, ratio_fit = plot_soil_volume_and_ratio_vs_time(
+        displayed_volume=volume_data["displayed_volume"],
+        area_pass=volume_data["area_pass"],
+        displayed_ratio=ratio_data["displayed_ratio"],
+        live_ratio=ratio_data["live_ratio"],
+        pass_end_idx=volume_data["pass_end_idx"],
+        final_area_per_pass=volume_data["final_area_per_pass"],
+    )
+
+    print_summary(
+        passes=passes,
+        final_area_per_pass=volume_data["final_area_per_pass"],
+        final_torque_per_pass=volume_data["final_torque_per_pass"],
+        displayed_volume=volume_data["displayed_volume"],
+        displayed_ratio=ratio_data["displayed_ratio"],
+        volume_fit=volume_fit,
+        ratio_fit=ratio_fit,
+    )
+
+
+if __name__ == "__main__":
+    main()

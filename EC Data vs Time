@@ -1,0 +1,187 @@
+# File: plot_ec_vs_time.py
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+
+INPUT_FILE = Path(__file__).resolve().parent / "flight_log_huntsville_4_24.txt"
+
+TIME_START_S = 85.0
+TIME_END_S = 500.0
+
+PARACHUTE_DETACHMENT_S = 88.5
+MOTOR_ACTUATION_S = 98.5
+
+EC_COLOR = "#B41F8F"
+PARACHUTE_COLOR = "red"
+MOTOR_COLOR = "purple"
+
+FIG_WIDTH = 16
+FIG_HEIGHT = 7
+LINE_WIDTH = 1.2
+SHOW_POINTS = False
+MARKER_SIZE = 1.5
+
+USE_UT_TOP_AXIS = True
+EC_Y_MIN = -100
+EC_Y_MAX = 1400
+
+
+def load_ec_data(file_path: Path) -> pd.DataFrame:
+    if not file_path.exists():
+        raise FileNotFoundError(
+            f"Input file not found:\n{file_path}\n\n"
+            "Put the data file in the same folder as this script or update INPUT_FILE."
+        )
+
+    df = pd.read_csv(file_path, low_memory=False)
+    df.columns = df.columns.str.strip()
+
+    required_columns = {"TIME", "millis", "ec"}
+    missing_columns = required_columns - set(df.columns)
+    if missing_columns:
+        missing = ", ".join(sorted(missing_columns))
+        raise ValueError(f"Missing required column(s): {missing}")
+
+    df["TIME"] = pd.to_datetime(df["TIME"], errors="coerce")
+    df["millis"] = pd.to_numeric(df["millis"], errors="coerce")
+    df["ec"] = pd.to_numeric(df["ec"], errors="coerce")
+
+    df = df.dropna(subset=["TIME", "millis", "ec"]).copy()
+    if df.empty:
+        raise ValueError("No valid EC data found after cleaning.")
+
+    df = df.sort_values("millis").reset_index(drop=True)
+
+    first_millis = df["millis"].iloc[0]
+    df["time_s"] = (df["millis"] - first_millis) / 1000.0
+
+    return df
+
+
+def trim_time_window(df: pd.DataFrame, start_s: float, end_s: float) -> pd.DataFrame:
+    trimmed = df[(df["time_s"] >= start_s) & (df["time_s"] <= end_s)].copy().reset_index(drop=True)
+    if trimmed.empty:
+        raise ValueError(f"No data found in the requested window: {start_s} to {end_s} seconds.")
+    return trimmed
+
+
+def add_event_markers(ax: plt.Axes, start_s: float, end_s: float) -> list[Line2D]:
+    handles: list[Line2D] = []
+
+    if start_s <= PARACHUTE_DETACHMENT_S <= end_s:
+        ax.axvline(
+            x=PARACHUTE_DETACHMENT_S,
+            color=PARACHUTE_COLOR,
+            linestyle="--",
+            linewidth=1.0,
+        )
+        handles.append(
+            Line2D(
+                [0],
+                [0],
+                color=PARACHUTE_COLOR,
+                linestyle="--",
+                linewidth=1.0,
+                label=f"Parachute Detachment (t={PARACHUTE_DETACHMENT_S:.1f} s)",
+            )
+        )
+
+    if start_s <= MOTOR_ACTUATION_S <= end_s:
+        ax.axvline(
+            x=MOTOR_ACTUATION_S,
+            color=MOTOR_COLOR,
+            linestyle="--",
+            linewidth=1.0,
+        )
+        handles.append(
+            Line2D(
+                [0],
+                [0],
+                color=MOTOR_COLOR,
+                linestyle="--",
+                linewidth=1.0,
+                label=f"Motor Actuation Begins (t={MOTOR_ACTUATION_S:.1f} s)",
+            )
+        )
+
+    return handles
+
+
+def add_ut_top_axis(ax: plt.Axes, df: pd.DataFrame) -> None:
+    ax_top = ax.twiny()
+    ax_top.set_xlim(ax.get_xlim())
+
+    x_min, x_max = ax.get_xlim()
+    bottom_ticks = [tick for tick in ax.get_xticks() if x_min <= tick <= x_max]
+
+    time_values = df["time_s"].to_numpy()
+    utc_values = df["TIME"].reset_index(drop=True)
+
+    tick_labels: list[str] = []
+    for tick in bottom_ticks:
+        nearest_idx = int(np.abs(time_values - tick).argmin())
+        tick_labels.append(utc_values.iloc[nearest_idx].strftime("%H:%M:%S"))
+
+    ax_top.set_xticks(bottom_ticks)
+    ax_top.set_xticklabels(tick_labels)
+    ax_top.set_xlabel("Universal Time (UT)")
+
+
+def plot_ec_vs_time(df: pd.DataFrame, start_s: float, end_s: float) -> None:
+    fig, ax = plt.subplots(figsize=(FIG_WIDTH, FIG_HEIGHT))
+
+    if SHOW_POINTS:
+        ec_line = ax.plot(
+            df["time_s"],
+            df["ec"],
+            color=EC_COLOR,
+            linewidth=LINE_WIDTH,
+            marker=".",
+            markersize=MARKER_SIZE,
+            label="E.C. Sensor (µS/cm)",
+        )[0]
+    else:
+        ec_line = ax.plot(
+            df["time_s"],
+            df["ec"],
+            color=EC_COLOR,
+            linewidth=LINE_WIDTH,
+            label="E.C. Sensor (µS/cm)",
+        )[0]
+
+    event_handles = add_event_markers(ax, start_s, end_s)
+
+    ax.set_xlim(start_s, end_s)
+    ax.set_ylim(EC_Y_MIN, EC_Y_MAX)
+    ax.set_xlabel("Time Since Launch (s)")
+    ax.set_ylabel("E.C. Sensor Reading (µS/cm)")
+    ax.set_title(f"E.C. Sensor vs Time ({start_s:.0f}s to {end_s:.0f}s)")
+    ax.grid(True, linewidth=0.5, alpha=0.4)
+
+    if USE_UT_TOP_AXIS:
+        add_ut_top_axis(ax, df)
+
+    ax.legend(
+        handles=[ec_line] + event_handles,
+        loc="upper right",
+        fontsize=8,
+        frameon=True,
+    )
+
+    plt.tight_layout()
+    plt.show()
+    plt.close(fig)
+
+
+def main() -> None:
+    df = load_ec_data(INPUT_FILE)
+    df_window = trim_time_window(df, TIME_START_S, TIME_END_S)
+    plot_ec_vs_time(df_window, TIME_START_S, TIME_END_S)
+
+
+if __name__ == "__main__":
+    main()

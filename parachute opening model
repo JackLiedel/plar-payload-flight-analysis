@@ -1,0 +1,197 @@
+# File: fit_parabola_61p58_to_61p62.py
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+INPUT_FILE = Path(__file__).resolve().parent / "flight_log_huntsville_4_24.txt"
+
+FIT_START_S = 61.5826
+FIT_END_S = 61.6186
+
+SATURATION_G = 16.0
+CLIP_THRESHOLD_G = 25
+
+RAW_COLOR = "#111111"
+FIT_COLOR = "#C84B31"
+USED_COLOR = "#1F77B4"
+PEAK_COLOR = "#DCA848"
+SAT_COLOR = "#7A1FA2"
+
+
+def load_acceleration_data(file_path: Path) -> pd.DataFrame:
+    if not file_path.exists():
+        raise FileNotFoundError(
+            f"Input file not found:\n{file_path}\n\n"
+            "Put the flight log in the same folder as this script or update INPUT_FILE."
+        )
+
+    df = pd.read_csv(file_path, low_memory=False)
+    df.columns = df.columns.str.strip()
+
+    required_columns = {"millis", "ax_G", "ay_G", "az_G"}
+    missing_columns = required_columns - set(df.columns)
+    if missing_columns:
+        raise ValueError(f"Missing required column(s): {', '.join(sorted(missing_columns))}")
+
+    for column in ["millis", "ax_G", "ay_G", "az_G"]:
+        df[column] = pd.to_numeric(df[column], errors="coerce")
+
+    df = df.dropna(subset=["millis", "ax_G", "ay_G", "az_G"]).copy()
+    if df.empty:
+        raise ValueError("No valid acceleration data found after cleaning.")
+
+    df = df.sort_values("millis").drop_duplicates(subset=["millis"]).reset_index(drop=True)
+
+    first_millis = df["millis"].iloc[0]
+    df["time_s"] = (df["millis"] - first_millis) / 1000.0
+    df["a_mag_raw"] = np.sqrt(df["ax_G"] ** 2 + df["ay_G"] ** 2 + df["az_G"] ** 2)
+
+    return df
+
+
+def fit_interval_parabola(
+    df: pd.DataFrame,
+    fit_start_s: float,
+    fit_end_s: float,
+    clip_threshold_g: float,
+) -> tuple[pd.DataFrame, dict]:
+    interval_df = df[(df["time_s"] >= fit_start_s) & (df["time_s"] <= fit_end_s)].copy()
+    if interval_df.empty:
+        raise ValueError(f"No data found in interval {fit_start_s:.6f} s to {fit_end_s:.6f} s.")
+
+    fit_df = interval_df[interval_df["a_mag_raw"] < clip_threshold_g].copy()
+    if len(fit_df) < 3:
+        raise ValueError(
+            "Need at least 3 unclipped points in the interval to fit a parabola. "
+            "Raise CLIP_THRESHOLD_G slightly or widen the interval."
+        )
+
+    t = fit_df["time_s"].to_numpy(dtype=float)
+    y = fit_df["a_mag_raw"].to_numpy(dtype=float)
+
+    a, b, c = np.polyfit(t, y, 2)
+
+    if np.isclose(a, 0.0):
+        raise ValueError("Quadratic fit is degenerate in this interval.")
+
+    peak_time_s = -b / (2.0 * a)
+    peak_g = a * peak_time_s ** 2 + b * peak_time_s + c
+
+    fit_time_s = np.linspace(fit_start_s, fit_end_s, 400)
+    fit_g = a * fit_time_s ** 2 + b * fit_time_s + c
+
+    return interval_df, {
+        "fit_df": fit_df,
+        "a": float(a),
+        "b": float(b),
+        "c": float(c),
+        "peak_time_s": float(peak_time_s),
+        "peak_g": float(peak_g),
+        "fit_time_s": fit_time_s,
+        "fit_g": fit_g,
+    }
+
+
+def plot_fit(interval_df: pd.DataFrame, fit: dict) -> None:
+    fig, ax = plt.subplots(figsize=(12, 6))
+
+    ax.plot(
+        interval_df["time_s"],
+        interval_df["a_mag_raw"],
+        color=RAW_COLOR,
+        linewidth=1.2,
+        marker=".",
+        markersize=4,
+        label="|a| raw",
+    )
+
+    ax.scatter(
+        fit["fit_df"]["time_s"],
+        fit["fit_df"]["a_mag_raw"],
+        color=USED_COLOR,
+        s=35,
+        zorder=5,
+        label="Points used in fit",
+    )
+
+    ax.plot(
+        fit["fit_time_s"],
+        fit["fit_g"],
+        color=FIT_COLOR,
+        linewidth=2.0,
+        linestyle="--",
+        label="Parabolic fit",
+    )
+
+    ax.axhline(
+        y=SATURATION_G,
+        color=SAT_COLOR,
+        linewidth=1.0,
+        linestyle=":",
+        label=f"Saturation ({SATURATION_G:.1f} g)",
+    )
+
+    ax.scatter(
+        [fit["peak_time_s"]],
+        [fit["peak_g"]],
+        color=PEAK_COLOR,
+        s=70,
+        zorder=6,
+        label="Estimated peak",
+    )
+
+    ax.axvline(fit["peak_time_s"], color=PEAK_COLOR, linestyle=":", linewidth=1.0)
+
+    ax.set_xlim(FIT_START_S, FIT_END_S)
+    ax.set_xlabel("Time Since Launch (s)")
+    ax.set_ylabel("Acceleration Magnitude")
+    ax.set_title(f"Parabolic Fit of |a| on {FIT_START_S:.2f}s to {FIT_END_S:.2f}s")
+    ax.grid(True, linewidth=0.5, alpha=0.4)
+    ax.legend(loc="upper right")
+
+    summary = (
+        f"Fit interval: {FIT_START_S:.2f} to {FIT_END_S:.2f} s\n"
+        f"Clip threshold: {CLIP_THRESHOLD_G:.2f} g\n"
+        f"Estimated peak time: {fit['peak_time_s']:.6f} s\n"
+        f"Estimated peak magnitude: {fit['peak_g']:.3f} g"
+    )
+    ax.text(
+        0.02,
+        0.98,
+        summary,
+        transform=ax.transAxes,
+        ha="left",
+        va="top",
+        bbox={"boxstyle": "round", "facecolor": "white", "alpha": 0.9, "edgecolor": "0.7"},
+    )
+
+    plt.tight_layout()
+    plt.show()
+    plt.close(fig)
+
+
+def main() -> None:
+    df = load_acceleration_data(INPUT_FILE)
+    interval_df, fit = fit_interval_parabola(
+        df=df,
+        fit_start_s=FIT_START_S,
+        fit_end_s=FIT_END_S,
+        clip_threshold_g=CLIP_THRESHOLD_G,
+    )
+
+    print(f"Fit interval: {FIT_START_S:.6f} s to {FIT_END_S:.6f} s")
+    print(f"Points used in fit: {len(fit['fit_df'])}")
+    print(f"Estimated peak time: {fit['peak_time_s']:.6f} s")
+    print(f"Estimated peak magnitude: {fit['peak_g']:.6f} g")
+
+    if not (FIT_START_S <= fit["peak_time_s"] <= FIT_END_S):
+        print("Warning: parabola vertex falls outside the requested interval.")
+
+    plot_fit(interval_df, fit)
+
+
+if __name__ == "__main__":
+    main()

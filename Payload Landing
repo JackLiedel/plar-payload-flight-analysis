@@ -1,0 +1,513 @@
+# File: plot_payload_4d_wind_factor_negx.py
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Final
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from matplotlib import cm, colors
+from mpl_toolkits.mplot3d.art3d import Line3DCollection
+
+
+INPUT_FILE: Final = Path(__file__).resolve().parent / "flight_log_huntsville_4_24 long.txt"
+
+GROUND_ELEVATION_FT: Final = 805.0
+LAUNCH_TIME_S: Final = 6040.0 - 0.0151
+
+WINDOW_START_S: Final = 63.5
+WINDOW_END_S: Final = 101
+
+FREEZE_MOTION_START_S: Final = 90.0
+POST_90_TOTAL_DRIFT_FT: Final = 1.0
+
+MPH_TO_FTPS: Final = 5280.0 / 3600.0
+
+APOGEE_AGL_FT: Final = 4213.0
+
+LAUNCH_RAIL_EXIT_SPEED_FTPS: Final = 100.0
+LAUNCH_CANT_DEG_FROM_VERTICAL: Final = 4.0
+LAUNCH_HORIZONTAL_FACTOR: Final = 0.0
+
+WIND_SPEED_MPH: Final = 8.0
+WIND_HEADING_DEG_EAST_OF_NORTH: Final = -135.0
+WIND_DRIFT_FACTOR: Final = 1
+WIND_ACTIVE_AFTER_APOGEE_ONLY: Final = True
+
+ARROW_EVERY_S: Final = 0.5
+ARROW_LENGTH_FT: Final = 10.0
+
+FIG_WIDTH: Final = 11
+FIG_HEIGHT: Final = 8
+
+TRAJECTORY_LINE_WIDTH: Final = 2.4
+GROUND_PROJECTION_LINE_WIDTH: Final = 1.3
+
+
+def load_flight_data(file_path: Path) -> pd.DataFrame:
+    if not file_path.exists():
+        raise FileNotFoundError(f"Input file not found:\n{file_path}")
+
+    df = pd.read_csv(file_path, low_memory=False)
+    df.columns = df.columns.str.strip()
+
+    required_columns = [
+        "TIME",
+        "millis",
+        "state",
+        "yaw_deg",
+        "pitch_deg",
+        "roll_deg",
+        "ax_G",
+        "ay_G",
+        "az_G",
+        "altitude_ft",
+    ]
+    missing_columns = [column for column in required_columns if column not in df.columns]
+    if missing_columns:
+        raise ValueError(f"Missing required columns: {', '.join(missing_columns)}")
+
+    df["TIME"] = pd.to_datetime(df["TIME"], errors="coerce")
+
+    numeric_columns = [
+        "millis",
+        "yaw_deg",
+        "pitch_deg",
+        "roll_deg",
+        "ax_G",
+        "ay_G",
+        "az_G",
+        "altitude_ft",
+    ]
+    for column in numeric_columns:
+        df[column] = pd.to_numeric(df[column], errors="coerce")
+
+    df = df.dropna(subset=["TIME", *numeric_columns]).copy()
+    if df.empty:
+        raise ValueError("No valid flight data found after cleaning.")
+
+    df = df.sort_values("millis").reset_index(drop=True)
+
+    first_millis = float(df["millis"].iloc[0])
+    df["time_s"] = (df["millis"] - first_millis) / 1000.0
+    df["time_since_launch"] = df["time_s"] - LAUNCH_TIME_S
+    df["up_ft"] = df["altitude_ft"] - GROUND_ELEVATION_FT
+
+    return df
+
+
+def trim_time_window(df: pd.DataFrame, start_s: float, end_s: float) -> pd.DataFrame:
+    out = df[
+        (df["time_since_launch"] >= start_s)
+        & (df["time_since_launch"] <= end_s)
+    ].copy()
+
+    if out.empty:
+        raise ValueError(
+            f"No data found in requested window: {start_s:.1f}s to {end_s:.1f}s."
+        )
+
+    return out.reset_index(drop=True)
+
+
+def rotation_matrix_body_to_world(
+    roll_rad: float,
+    pitch_rad: float,
+    yaw_rad: float,
+) -> np.ndarray:
+    cr = np.cos(roll_rad)
+    sr = np.sin(roll_rad)
+    cp = np.cos(pitch_rad)
+    sp = np.sin(pitch_rad)
+    cy = np.cos(yaw_rad)
+    sy = np.sin(yaw_rad)
+
+    rx = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [0.0, cr, -sr],
+            [0.0, sr, cr],
+        ],
+        dtype=float,
+    )
+    ry = np.array(
+        [
+            [cp, 0.0, sp],
+            [0.0, 1.0, 0.0],
+            [-sp, 0.0, cp],
+        ],
+        dtype=float,
+    )
+    rz = np.array(
+        [
+            [cy, -sy, 0.0],
+            [sy, cy, 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=float,
+    )
+
+    return rz @ ry @ rx
+
+
+def cumulative_trapezoid_vector(values: np.ndarray, t: np.ndarray) -> np.ndarray:
+    values = np.asarray(values, dtype=float)
+    t = np.asarray(t, dtype=float)
+
+    out = np.zeros_like(values, dtype=float)
+    if len(values) < 2:
+        return out
+
+    dt = np.diff(t)
+    avg = 0.5 * (values[1:] + values[:-1])
+    out[1:] = np.cumsum(avg * dt[:, None], axis=0)
+    return out
+
+
+def nearest_index_for_time(df: pd.DataFrame, target_time_s: float) -> int:
+    return int((df["time_since_launch"] - target_time_s).abs().idxmin())
+
+
+def nearest_index_for_altitude(df: pd.DataFrame, target_up_ft: float) -> int:
+    return int((df["up_ft"] - target_up_ft).abs().idxmin())
+
+
+def choose_arrow_indices_by_time(time_s: np.ndarray, arrow_every_s: float) -> np.ndarray:
+    time_s = np.asarray(time_s, dtype=float)
+
+    if len(time_s) == 0:
+        return np.array([], dtype=int)
+    if len(time_s) == 1:
+        return np.array([0], dtype=int)
+
+    selected = [0]
+    next_time = time_s[0] + arrow_every_s
+
+    for i in range(1, len(time_s)):
+        if time_s[i] >= next_time:
+            selected.append(i)
+            next_time += arrow_every_s
+
+    if selected[-1] != len(time_s) - 1:
+        selected.append(len(time_s) - 1)
+
+    return np.array(selected, dtype=int)
+
+
+def make_segments(east_ft: np.ndarray, north_ft: np.ndarray, up_ft: np.ndarray) -> np.ndarray:
+    points = np.column_stack([east_ft, north_ft, up_ft]).reshape(-1, 1, 3)
+    return np.concatenate([points[:-1], points[1:]], axis=1)
+
+
+def get_payload_long_axis_world_vector(
+    roll_rad: float,
+    pitch_rad: float,
+    yaw_rad: float,
+) -> np.ndarray:
+    rotation = rotation_matrix_body_to_world(roll_rad, pitch_rad, yaw_rad)
+
+    # Payload upright direction is -X because ax_G ≈ -1 on the pad when upright.
+    world_vector = rotation @ np.array([-1.0, 0.0, 0.0], dtype=float)
+    norm = np.linalg.norm(world_vector)
+    if norm <= 1e-12:
+        return np.array([0.0, 0.0, 1.0], dtype=float)
+
+    return world_vector / norm
+
+
+def launch_horizontal_velocity_ftps() -> np.ndarray:
+    cant_rad = np.deg2rad(LAUNCH_CANT_DEG_FROM_VERTICAL)
+    horizontal_speed = LAUNCH_RAIL_EXIT_SPEED_FTPS * np.sin(cant_rad) * LAUNCH_HORIZONTAL_FACTOR
+
+    east_speed = 0.0
+    north_speed = -horizontal_speed
+
+    return np.array([east_speed, north_speed], dtype=float)
+
+
+def wind_horizontal_velocity_ftps() -> np.ndarray:
+    speed_ftps = WIND_SPEED_MPH * MPH_TO_FTPS * WIND_DRIFT_FACTOR
+    heading_rad = np.deg2rad(WIND_HEADING_DEG_EAST_OF_NORTH)
+
+    east_speed = speed_ftps * np.sin(heading_rad)
+    north_speed = speed_ftps * np.cos(heading_rad)
+
+    return np.array([east_speed, north_speed], dtype=float)
+
+
+def build_horizontal_path(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+
+    t = out["time_since_launch"].to_numpy(dtype=float)
+    east = np.zeros(len(out), dtype=float)
+    north = np.zeros(len(out), dtype=float)
+
+    launch_vel = launch_horizontal_velocity_ftps()
+    wind_vel = wind_horizontal_velocity_ftps()
+
+    if WIND_ACTIVE_AFTER_APOGEE_ONLY:
+        wind_start_idx = nearest_index_for_altitude(out, APOGEE_AGL_FT)
+    else:
+        wind_start_idx = 0
+
+    for i in range(1, len(out)):
+        dt = float(t[i] - t[i - 1])
+        if dt <= 0.0:
+            east[i] = east[i - 1]
+            north[i] = north[i - 1]
+            continue
+
+        horizontal_velocity = launch_vel.copy()
+
+        if i >= wind_start_idx:
+            horizontal_velocity += wind_vel
+
+        east[i] = east[i - 1] + horizontal_velocity[0] * dt
+        north[i] = north[i - 1] + horizontal_velocity[1] * dt
+
+    out["east_ft_raw"] = east
+    out["north_ft_raw"] = north
+
+    return out
+
+
+def apply_post90_motion_constraint(
+    df: pd.DataFrame,
+    freeze_motion_start_s: float,
+    final_time_s: float,
+    post90_total_drift_ft: float,
+) -> pd.DataFrame:
+    out = df.copy()
+
+    east = out["east_ft_raw"].to_numpy(dtype=float, copy=True)
+    north = out["north_ft_raw"].to_numpy(dtype=float, copy=True)
+
+    freeze_idx = nearest_index_for_time(out, freeze_motion_start_s)
+    final_idx = nearest_index_for_time(out, final_time_s)
+
+    freeze_east = float(east[freeze_idx])
+    freeze_north = float(north[freeze_idx])
+
+    final_roll_deg = float(out["roll_deg"].iloc[final_idx])
+    final_pitch_deg = float(out["pitch_deg"].iloc[final_idx])
+    final_yaw_deg = float(out["yaw_deg"].iloc[final_idx])
+
+    final_long_axis_world = get_payload_long_axis_world_vector(
+        np.deg2rad(final_roll_deg),
+        np.deg2rad(final_pitch_deg),
+        np.deg2rad(final_yaw_deg),
+    )
+
+    horizontal_direction = final_long_axis_world[:2].astype(float, copy=True)
+    horizontal_norm = float(np.linalg.norm(horizontal_direction))
+
+    if horizontal_norm <= 1e-12:
+        horizontal_unit = np.array([-1.0, 0.0], dtype=float)
+    else:
+        horizontal_unit = horizontal_direction / horizontal_norm
+
+    post_mask = out.index > freeze_idx
+    if post_mask.any():
+        times_post = out.loc[post_mask, "time_since_launch"].to_numpy(dtype=float)
+        denom = max(final_time_s - freeze_motion_start_s, 1e-9)
+        progress = np.clip((times_post - freeze_motion_start_s) / denom, 0.0, 1.0)
+
+        east[post_mask] = freeze_east + horizontal_unit[0] * post90_total_drift_ft * progress
+        north[post_mask] = freeze_north + horizontal_unit[1] * post90_total_drift_ft * progress
+
+    out["east_ft"] = east - float(east[0])
+    out["north_ft"] = north - float(north[0])
+    out["post90_heading_east"] = horizontal_unit[0]
+    out["post90_heading_north"] = horizontal_unit[1]
+
+    return out
+
+
+def compute_drift_metrics(df: pd.DataFrame) -> tuple[float, float, float]:
+    east_drift_ft = float(df["east_ft"].iloc[-1] - df["east_ft"].iloc[0])
+    north_drift_ft = float(df["north_ft"].iloc[-1] - df["north_ft"].iloc[0])
+    total_drift_ft = float(np.hypot(east_drift_ft, north_drift_ft))
+    return east_drift_ft, north_drift_ft, total_drift_ft
+
+
+def print_model_summary(df: pd.DataFrame) -> None:
+    launch_vel = launch_horizontal_velocity_ftps()
+    wind_vel = wind_horizontal_velocity_ftps()
+
+    final_idx = len(df) - 1
+    final_time_s = float(df["time_since_launch"].iloc[final_idx])
+    final_roll_deg = float(df["roll_deg"].iloc[final_idx])
+    final_pitch_deg = float(df["pitch_deg"].iloc[final_idx])
+    final_yaw_deg = float(df["yaw_deg"].iloc[final_idx])
+
+    long_axis_world = get_payload_long_axis_world_vector(
+        np.deg2rad(final_roll_deg),
+        np.deg2rad(final_pitch_deg),
+        np.deg2rad(final_yaw_deg),
+    )
+
+    east_drift_ft, north_drift_ft, total_drift_ft = compute_drift_metrics(df)
+
+    print("Launch horizontal velocity:")
+    print(f"  East  = {launch_vel[0]:.3f} ft/s")
+    print(f"  North = {launch_vel[1]:.3f} ft/s")
+
+    print("Constant wind drift velocity:")
+    print(f"  East  = {wind_vel[0]:.3f} ft/s")
+    print(f"  North = {wind_vel[1]:.3f} ft/s")
+
+    print(f"Wind starts after apogee only = {WIND_ACTIVE_AFTER_APOGEE_ONLY}")
+    print(f"Final sample time = {final_time_s:.3f} s")
+    print(f"Final IMU roll  = {final_roll_deg:.3f} deg")
+    print(f"Final IMU pitch = {final_pitch_deg:.3f} deg")
+    print(f"Final IMU yaw   = {final_yaw_deg:.3f} deg")
+    print("Payload longitudinal axis (-X) in world frame at final sample:")
+    print(f"  East  = {long_axis_world[0]:.6f}")
+    print(f"  North = {long_axis_world[1]:.6f}")
+    print(f"  Up    = {long_axis_world[2]:.6f}")
+    print("Final drift:")
+    print(f"  East  = {east_drift_ft:.3f} ft")
+    print(f"  North = {north_drift_ft:.3f} ft")
+    print(f"  Total = {total_drift_ft:.3f} ft")
+
+
+def add_summary_annotation(ax: plt.Axes, df: pd.DataFrame) -> None:
+    east_drift_ft, north_drift_ft, total_drift_ft = compute_drift_metrics(df)
+
+    final_idx = len(df) - 1
+    final_roll_deg = float(df["roll_deg"].iloc[final_idx])
+    final_pitch_deg = float(df["pitch_deg"].iloc[final_idx])
+    final_yaw_deg = float(df["yaw_deg"].iloc[final_idx])
+
+    launch_vel = launch_horizontal_velocity_ftps()
+    wind_vel = wind_horizontal_velocity_ftps()
+
+    text = (
+        f"Wind factor: {WIND_DRIFT_FACTOR:.2f}\n"
+        f"Wind vel E/N: {wind_vel[0]:.1f}, {wind_vel[1]:.1f} ft/s\n"
+        f"Launch horiz E/N: {launch_vel[0]:.1f}, {launch_vel[1]:.1f} ft/s\n"
+        f"Wind after apogee only: {WIND_ACTIVE_AFTER_APOGEE_ONLY}\n"
+        f"Post-90 motion: {POST_90_TOTAL_DRIFT_FT:.1f} ft\n"
+        f"Final time: {df['time_since_launch'].iloc[final_idx]:.1f} s\n"
+        f"Drift: {total_drift_ft:.1f} ft\n"
+        f"East: {east_drift_ft:.1f} ft\n"
+        f"North: {north_drift_ft:.1f} ft\n"
+        f"Final roll: {final_roll_deg:.1f}°\n"
+        f"Final pitch: {final_pitch_deg:.1f}°\n"
+        f"Final yaw: {final_yaw_deg:.1f}°"
+    )
+
+    ax.text2D(
+        0.02,
+        0.95,
+        text,
+        transform=ax.transAxes,
+        fontsize=10,
+        va="top",
+        bbox={"facecolor": "white", "edgecolor": "black", "alpha": 0.92},
+    )
+
+
+def plot_4d_landing(df: pd.DataFrame) -> None:
+    east_ft = df["east_ft"].to_numpy(dtype=float)
+    north_ft = df["north_ft"].to_numpy(dtype=float)
+    up_ft = df["up_ft"].to_numpy(dtype=float)
+    time_since_launch = df["time_since_launch"].to_numpy(dtype=float)
+
+    fig = plt.figure(figsize=(FIG_WIDTH, FIG_HEIGHT))
+    ax = fig.add_subplot(111, projection="3d")
+
+    norm = colors.Normalize(vmin=float(time_since_launch.min()), vmax=float(time_since_launch.max()))
+    cmap = cm.get_cmap("jet")
+
+    segments = make_segments(east_ft, north_ft, up_ft)
+    trajectory = Line3DCollection(
+        segments,
+        cmap=cmap,
+        norm=norm,
+        linewidth=TRAJECTORY_LINE_WIDTH,
+    )
+    trajectory.set_array(time_since_launch[:-1])
+    ax.add_collection3d(trajectory)
+
+    ax.plot(
+        east_ft,
+        north_ft,
+        np.zeros_like(up_ft),
+        linestyle="--",
+        linewidth=GROUND_PROJECTION_LINE_WIDTH,
+        color="black",
+        label="Ground projection",
+    )
+
+    freeze_idx = nearest_index_for_time(df, FREEZE_MOTION_START_S)
+    final_idx = nearest_index_for_time(df, WINDOW_END_S)
+
+    ax.scatter(east_ft[0], north_ft[0], up_ft[0], s=42, color="lime", label="Window start")
+    ax.scatter(east_ft[freeze_idx], north_ft[freeze_idx], up_ft[freeze_idx], s=50, color="orange", label="90 s")
+    ax.scatter(east_ft[final_idx], north_ft[final_idx], up_ft[final_idx], s=42, color="magenta", label="100.5 s")
+
+    roll_rad = np.deg2rad(df["roll_deg"].to_numpy(dtype=float))
+    pitch_rad = np.deg2rad(df["pitch_deg"].to_numpy(dtype=float))
+    yaw_rad = np.deg2rad(df["yaw_deg"].to_numpy(dtype=float))
+
+    for idx in choose_arrow_indices_by_time(time_since_launch, ARROW_EVERY_S):
+        direction = get_payload_long_axis_world_vector(
+            roll_rad[idx],
+            pitch_rad[idx],
+            yaw_rad[idx],
+        )
+        ax.quiver(
+            east_ft[idx],
+            north_ft[idx],
+            up_ft[idx],
+            direction[0] * ARROW_LENGTH_FT,
+            direction[1] * ARROW_LENGTH_FT,
+            direction[2] * ARROW_LENGTH_FT,
+            arrow_length_ratio=0.25,
+            linewidth=0.9,
+            color=cmap(norm(time_since_launch[idx])),
+        )
+
+    ax.set_title("Payload Landing 4D Trajectory")
+    ax.set_xlabel("East (ft)")
+    ax.set_ylabel("North (ft)")
+    ax.set_zlabel("Altitude AGL (ft)")
+
+    add_summary_annotation(ax, df)
+
+    colorbar = fig.colorbar(
+        cm.ScalarMappable(norm=norm, cmap=cmap),
+        ax=ax,
+        shrink=0.8,
+        pad=0.08,
+    )
+    colorbar.set_label("Seconds after launch")
+
+    ax.grid(True)
+    ax.legend(loc="upper right")
+
+    plt.tight_layout()
+    plt.show()
+    plt.close(fig)
+
+
+def main() -> None:
+    df = load_flight_data(INPUT_FILE)
+    df_window = trim_time_window(df, WINDOW_START_S, WINDOW_END_S)
+    df_path = build_horizontal_path(df_window)
+    df_plot = apply_post90_motion_constraint(
+        df_path,
+        freeze_motion_start_s=FREEZE_MOTION_START_S,
+        final_time_s=WINDOW_END_S,
+        post90_total_drift_ft=POST_90_TOTAL_DRIFT_FT,
+    )
+
+    print_model_summary(df_plot)
+    plot_4d_landing(df_plot)
+
+
+if __name__ == "__main__":
+    main()

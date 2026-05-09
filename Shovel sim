@@ -1,0 +1,304 @@
+import matplotlib
+matplotlib.use("TkAgg")
+
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation
+
+# -----------------------
+# Parameters (your model)
+# -----------------------
+x0 = 0.0
+min_distance_from_small_leg_to_shovel_tip_middle = 0.5+ 8.50
+height = 0.1039*min_distance_from_small_leg_to_shovel_tip_middle
+#y0 = height + 3         #Nominal- airframe height above ground at start
+y0= 1.9 + height #probable real heigh for airframe being above the ground A HEIGHT OF 1.9 CORRESPONDS TO THE PAYLOAD BEING SMACK ON THE GROUND
+r = 1.9               # airframe center -> shovel pivot
+R_Shovel = 4.09       # pivot -> shovel tip
+t_end = 5 * 60 #5 is minutes of actuation
+t = np.linspace(0, t_end, 2000)
+
+T_1 = np.deg2rad(15)
+T_2 = np.deg2rad(160)
+
+
+# -----------------------
+# Kinematics (local frame)
+# -----------------------
+x1 = r * np.cos(0.628 * t + T_1)
+y1 = r * np.sin(0.628 * t + T_1)
+
+# shovel rotation relative to airframe linkage:
+phase2 = 0.628 * t - (0.628 * t / 100) + T_2
+x2 = R_Shovel * np.cos(phase2)
+y2 = R_Shovel * np.sin(phase2)
+
+S_Tip_x = x1 + x2
+S_Tip_y = y1 + y2
+
+# Distance from tip to airframe center
+tip_to_center_distance = np.sqrt(S_Tip_x**2 + S_Tip_y**2) * 0.0254 # convert from inches to meters
+
+# Shovel digging depth: difference from 360 degrees (one full rotation) prior
+rotation_period = 2 * np.pi / 0.628  # time for one full rotation
+dt_per_index = t[1] - t[0]
+index_offset = int(round(rotation_period / dt_per_index))
+shovel_digging_depth = np.zeros_like(tip_to_center_distance)
+for i in range(index_offset, len(tip_to_center_distance)):
+    shovel_digging_depth[i] = tip_to_center_distance[i] - tip_to_center_distance[i - index_offset]
+
+# Shovel Vectors
+L1 = 1.9
+L2 = 2.85
+
+a1 = np.deg2rad(-180+42.71)    # from tip → pivot
+a2 = np.deg2rad(-68.2)   #for the angle add the two smaller ones together and flip to - (should be about 40+30=~70 ->-70)
+
+
+# World frame
+X = x0 + S_Tip_x
+Y = y0 + S_Tip_y
+
+# -----------------------
+# Soil / area-per-pass logic
+# -----------------------
+y_level = 0.0            # ground line
+Yg = Y - y_level         # y relative to ground (below ground => negative)
+depth_meters = (-Yg) * 0.0254    # convert to meters
+
+# Detect passes: start when crossing downward (above -> below), end when crossing upward (below -> above)
+down_idx = np.where((Yg[:-1] > 0) & (Yg[1:] <= 0))[0]
+up_idx   = np.where((Yg[:-1] <= 0) & (Yg[1:] > 0))[0]
+
+# Calcs for shovel torque
+soil_density = 1600
+gravity = 9.81
+passive_earth_coefficient = 0.573
+dynamic_earth_coefficient = 0.625
+earth_friction_coefficient = 0.5
+shovel_width = 0.0254
+shovel_length = 0.0762
+#depth_meters = 0.05
+
+front_pressure = passive_earth_coefficient*soil_density*gravity*depth_meters*(shovel_digging_depth*shovel_width)
+bottom_pressure = 0.5*dynamic_earth_coefficient*gravity*depth_meters*soil_density*(shovel_width*shovel_length)
+side_pressure = 0.5*soil_density*gravity*dynamic_earth_coefficient*depth_meters*(shovel_length*depth_meters)
+net_frictional = earth_friction_coefficient*(bottom_pressure + 2*side_pressure)
+net_tangential = net_frictional + front_pressure
+
+
+passes = []
+j = 0
+for d in down_idx:
+    while j < len(up_idx) and up_idx[j] <= d:
+        j += 1
+    if j < len(up_idx):
+        passes.append((d + 1, up_idx[j]))  # (start_index, end_index)
+        j += 1
+
+def area_unique_under_curve(Xseg, Yseg_rel):
+    xs = np.asarray(Xseg)
+    depth = np.maximum(0.0, -np.asarray(Yseg_rel))
+
+    if len(xs) < 2:
+        return 0.0
+
+    order = np.argsort(xs)
+    xs = xs[order]
+    depth = depth[order]
+
+    tol = 1e-4
+    x_unique = []
+    d_unique = []
+
+    k = 0
+    while k < len(xs):
+        xk = xs[k]
+        dk = depth[k]
+        k2 = k + 1
+        while k2 < len(xs) and abs(xs[k2] - xk) <= tol:
+            dk = max(dk, depth[k2])
+            k2 += 1
+        x_unique.append(xk)
+        d_unique.append(dk)
+        k = k2
+
+    x_unique = np.array(x_unique)
+    d_unique = np.array(d_unique)
+
+    if len(x_unique) < 2:
+        return 0.0
+
+    return np.trapezoid(d_unique, x_unique)
+
+# Precompute: area-so-far for the active pass at every time index AND torque
+area_pass = np.zeros_like(t)
+torque_pass = np.zeros_like(t)
+pass_number = np.full_like(t, -1, dtype=int)
+
+for p, (a, b) in enumerate(passes):
+    # Fill area during the pass; outside the pass remains 0 and pass_number remains -1
+    for i in range(a, b + 1):
+        area_pass[i] = 16.39*area_unique_under_curve(X[a:i+1], Yg[a:i+1])
+        torque_pass[i] = net_tangential[i]*tip_to_center_distance[i]
+        pass_number[i] = p
+
+# Final area for each pass (for printing summary)
+final_area_per_pass = []
+for (a, b) in passes:
+    final_area_per_pass.append(area_unique_under_curve(X[a:b+1], Yg[a:b+1]))
+final_area_per_pass = 16.39*np.array(final_area_per_pass)
+
+# Final torque for each pass (maximum torque value during the pass)
+final_torque_per_pass = []
+for (a, b) in passes:
+    final_torque_per_pass.append(np.max(torque_pass[a:b+1]))
+final_torque_per_pass = np.array(final_torque_per_pass)
+
+print("Pass summary (y=0 crossings):")
+if len(passes) == 0:
+    print("  No complete passes detected (tip may not go below y=0 and come back above).")
+else:
+    for p, (a, b) in enumerate(passes):
+        print(f"  Pass {p+1}: start t={t[a]:.2f}s, end t={t[b]:.2f}s, area={final_area_per_pass[p]:.4f} (length^2)")
+
+pass_end_idx = np.array([b for (a, b) in passes], dtype=int) if len(passes) else np.array([], dtype=int)
+
+
+# -----------------------
+# Animation setup
+# -----------------------
+fig, ax = plt.subplots()
+ax.set_aspect('equal', adjustable='box')
+ax.set_xlabel("Shovel tip X")
+ax.set_ylabel("Shovel tip Y")
+ax.set_title("Shovel Opening (Area per pass)")
+
+pad = 0.5
+ax.set_xlim(X.min() - pad, X.max() + pad)
+ax.set_ylim(Y.min() - pad, Y.max() + pad)
+
+# Ground line
+ax.axhline(y_level, linestyle="--")
+
+# Artists
+point, = ax.plot([], [], marker='o', markersize=7, linestyle='None', label="Tip")
+trail, = ax.plot([], [], linewidth=1, alpha=0.6)
+
+link1, = ax.plot([], [], linewidth=3, label="Airframe Center to Shovel Pivot")
+link2, = ax.plot([], [], linewidth=3, label="Shovel Pivot to Shovel Tip")
+linkA, = ax.plot([], [], lw=2, label="2.33 @ +42.71°")
+linkB, = ax.plot([], [], lw=2, label="2.85 @ +103.66° from A")
+joint, = ax.plot([], [], marker='o', markersize=6)
+
+time_text = ax.text(0.02, 0.95, "", transform=ax.transAxes)
+area_text = ax.text(0.02, 0.90, "", transform=ax.transAxes)
+torque_text = ax.text(0.02, 0.85, "", transform=ax.transAxes)
+distance_text = ax.text(0.02, 0.80, "", transform=ax.transAxes)
+depth_text = ax.text(0.02, 0.75, "", transform=ax.transAxes)
+#front_pressure_text = ax.text(0.02, 0.70, "", transform=ax.transAxes)
+#side_pressure_text = ax.text(0.02, 0.65, "", transform=ax.transAxes)
+#bottom_pressure_text = ax.text(0.02, 0.60, "", transform=ax.transAxes)
+
+ax.legend(loc="upper right", fontsize=5)
+
+#Shovel Link positions
+
+def init():
+    point.set_data([], [])
+    trail.set_data([], [])
+    link1.set_data([], [])
+    link2.set_data([], [])
+    linkA.set_data([], [])
+    linkB.set_data([], [])
+    joint.set_data([], [])
+    time_text.set_text("")
+    area_text.set_text("")
+    torque_text.set_text("")
+    distance_text.set_text("")
+    depth_text.set_text("")
+    #return point, trail, link1, link2, linkA,linkB, joint, time_text, area_text, torque_text, distance_text, depth_text, front_pressure_text, side_pressure_text, bottom_pressure_text
+    return point, trail, link1, link2, linkA,linkB, joint, time_text, area_text, torque_text, distance_text, depth_text
+
+
+
+def update(i):
+    # Base (origin) location
+    bx, by = x0, y0
+
+    # Joint position (world)
+    jx, jy = bx + x1[i], by + y1[i]
+
+    # Tip position (world)
+    tx, ty = X[i], Y[i]
+    # --- Shovel linkage vectors off the pivot ---
+    thetaA = phase2[i] + a1
+    thetaB = thetaA + a2
+    Ax = tx + L1 * np.cos(thetaA)
+    Ay = ty + L1 * np.sin(thetaA)
+
+    thetaB = thetaA + a2
+    Bx = Ax + L2 * np.cos(thetaB)
+    By = Ay + L2 * np.sin(thetaB)
+
+    linkA.set_data([tx, Ax], [ty, Ay])
+    linkB.set_data([Ax, Bx], [Ay, By])
+
+
+    # Link 1: base -> joint
+    link1.set_data([bx, jx], [by, jy])
+
+    # Link 2: joint -> tip
+    link2.set_data([jx, tx], [jy, ty])
+
+    # Markers
+    joint.set_data([jx], [jy])
+    point.set_data([tx], [ty])
+
+    # Trail (full so far)
+    N = 3000
+    i0 = max(0, i - N)
+    trail.set_data(X[i0:i+1], Y[i0:i+1])
+
+    # Text readouts
+    time_text.set_text(f"t = {t[i]:.2f} s")
+    distance_text.set_text(f"Tip to Center: {tip_to_center_distance[i]:.3f} m")
+    depth_text.set_text(f"Shovel Digging Depth: {shovel_digging_depth[i]:.4f} m")
+    #front_pressure_text.set_text(f"Front Pressure: {front_pressure[i]:.3f} Pa")
+    #side_pressure_text.set_text(f"Side Pressure: {side_pressure[i]:.3f} Pa")
+    #bottom_pressure_text.set_text(f"Bottom Pressure: {bottom_pressure[i]:.3f} Pa")
+
+    if pass_number[i] != -1:
+        # Currently digging: show live torque during the pass
+        torque_text.set_text(f"Torque: {torque_pass[i]:.3f} Nm")
+        # Currently digging: show live area in this pass
+        area_text.set_text(f"Soil volume (pass {pass_number[i]+1}): {area_pass[i]:.3f} mL")
+    else:
+        # Not digging: show the most recently completed pass (hold value)
+        if len(pass_end_idx) == 0:
+            torque_text.set_text("Torque (last pass): 0.000 Nm")
+            area_text.set_text("Soil area (last pass): 0.000")
+        else:
+            k = np.searchsorted(pass_end_idx, i, side="right") - 1
+            if k >= 0:
+                torque_text.set_text(f"Torque (last pass {k+1}): {final_torque_per_pass[k]:.3f} Nm")
+                area_text.set_text(f"Soil volume (last pass {k+1}): {final_area_per_pass[k]:.3f} mL")
+            else:
+                torque_text.set_text("Torque (last pass): 0.000 Nm")
+                area_text.set_text("Soil volume (last pass): 0.000 mL")
+
+    #return point, trail, link1, link2, linkA, linkB, joint, time_text, area_text, torque_text, distance_text, depth_text, front_pressure_text, side_pressure_text, bottom_pressure_text
+    return point, trail, link1, link2, linkA, linkB, joint, time_text, area_text, torque_text, distance_text, depth_text
+
+
+
+anim = FuncAnimation(
+    fig,
+    update,
+    frames=len(t),
+    init_func=init,
+    interval=20,
+    blit=False
+)
+
+plt.show()

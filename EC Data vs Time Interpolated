@@ -1,0 +1,334 @@
+from pathlib import Path
+from scipy.optimize import curve_fit
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+
+INPUT_FILE = Path(__file__).resolve().parent / "flight_log_huntsville_4_24.txt"
+
+TIME_START_S = 85.0
+TIME_END_S = 500.0
+
+PARACHUTE_DETACHMENT_S = 88.5
+MOTOR_ACTUATION_S = 98.5
+
+EC_MIN_FLIGHT = 950
+EC_MAX_FLIGHT = 1120
+
+LAB_K = 0.5
+LAB_N = 3
+
+SMOOTHING_WINDOW_SAMPLES = 21
+PEAK_MIN_SEPARATION_S = 5
+PEAK_MIN_PROMINENCE = 25.0
+PROMINENCE_WINDOW_S = 6.0
+
+FIG_WIDTH = 16
+FIG_HEIGHT = 7
+
+R_MAX = 2
+
+
+
+
+def load_ec_data(file_path):
+    if not file_path.exists():
+        raise FileNotFoundError(f"Could not find input file: {file_path}")
+
+    df = pd.read_csv(file_path, low_memory=False)
+    df.columns = df.columns.str.strip()
+
+    required = {"TIME", "millis", "ec"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"Missing required column(s): {', '.join(sorted(missing))}")
+
+    df["TIME"] = pd.to_datetime(df["TIME"], errors="coerce")
+    df["millis"] = pd.to_numeric(df["millis"], errors="coerce")
+    df["ec"] = pd.to_numeric(df["ec"], errors="coerce")
+
+    df = df.dropna(subset=["TIME", "millis", "ec"]).copy()
+    df = df.sort_values("millis").reset_index(drop=True)
+
+    first_millis = df["millis"].iloc[0]
+    df["time_s"] = (df["millis"] - first_millis) / 1000.0
+
+    return df
+
+def logistic(t, L, k, t0):
+    return L / (1 + np.exp(-k * (t - t0)))
+
+def smooth_ec(series, window):
+    if window % 2 == 0:
+        window += 1
+
+    return (
+        series.rolling(window=window, center=True, min_periods=1).median()
+        .rolling(window=window, center=True, min_periods=1).mean()
+    )
+
+
+def find_candidate_peaks(values):
+    peaks = []
+
+    for i in range(1, len(values) - 1):
+        if values[i] >= values[i - 1] and values[i] > values[i + 1]:
+            peaks.append(i)
+
+    return np.array(peaks, dtype=int)
+
+
+def estimate_peak_prominence(values, peak_index, window_samples):
+    left_start = max(0, peak_index - window_samples)
+    right_end = min(len(values), peak_index + window_samples + 1)
+
+    left_min = np.min(values[left_start:peak_index + 1])
+    right_min = np.min(values[peak_index:right_end])
+
+    return values[peak_index] - max(left_min, right_min)
+
+
+def select_peaks(time_values, smoothed_values, candidate_peaks):
+    if len(candidate_peaks) == 0:
+        return np.array([], dtype=int)
+
+    dt = float(np.median(np.diff(time_values)))
+    min_separation_samples = max(1, int(round(PEAK_MIN_SEPARATION_S / dt)))
+    prominence_window_samples = max(1, int(round(PROMINENCE_WINDOW_S / dt)))
+
+    qualified = []
+
+    for peak_index in candidate_peaks:
+        prominence = estimate_peak_prominence(
+            smoothed_values,
+            peak_index,
+            prominence_window_samples,
+        )
+
+        if prominence >= PEAK_MIN_PROMINENCE:
+            qualified.append(peak_index)
+
+    qualified = sorted(
+        qualified,
+        key=lambda idx: smoothed_values[idx],
+        reverse=True,
+    )
+
+    selected = []
+
+    for peak_index in qualified:
+        if all(abs(peak_index - existing) >= min_separation_samples for existing in selected):
+            selected.append(peak_index)
+
+    selected.sort()
+    return np.array(selected, dtype=int)
+
+
+def ec_to_ratio(ec):
+    """
+    Convert flight EC to soil:water ratio using the lab Hill shape,
+    capped so EC_MAX_FLIGHT corresponds to R_MAX instead of infinity.
+    """
+
+    # Fraction through the flight EC range
+    y_flight = (ec - EC_MIN_FLIGHT) / (EC_MAX_FLIGHT - EC_MIN_FLIGHT)
+    y_flight = np.clip(y_flight, 0, 1)
+
+    # Lab Hill fraction at the physical maximum ratio
+    y_at_rmax = (R_MAX**LAB_N) / (LAB_K**LAB_N + R_MAX**LAB_N)
+
+    # Map flight EC range onto valid lab fraction range
+    y = y_flight * y_at_rmax
+
+    # Invert Hill equation
+    r = ((LAB_K**LAB_N * y) / (1 - y)) ** (1 / LAB_N)
+
+    return r
+
+def ratio_to_ec(r):
+    """
+    Forward model used to verify the derived R(t).
+    """
+
+    y = (r**LAB_N) / (LAB_K**LAB_N + r**LAB_N)
+    ec = EC_MIN_FLIGHT + (EC_MAX_FLIGHT - EC_MIN_FLIGHT) * y
+
+    return ec
+
+def logistic_fixed_L(t, k, t0):
+    return R_MAX / (1 + np.exp(-k * (t - t0)))
+
+def add_event_markers(ax):
+    ax.axvline(
+        PARACHUTE_DETACHMENT_S,
+        color="red",
+        linestyle="--",
+        linewidth=1,
+        label="Parachute Detachment"
+    )
+
+    ax.axvline(
+        MOTOR_ACTUATION_S,
+        color="purple",
+        linestyle="--",
+        linewidth=1,
+        label="Motor Initiation"
+    )
+def main():
+    df = load_ec_data(INPUT_FILE)
+
+    df = df[
+        (df["time_s"] >= TIME_START_S)
+        & (df["time_s"] <= TIME_END_S)
+    ].copy().reset_index(drop=True)
+
+    smoothed_ec = smooth_ec(df["ec"], SMOOTHING_WINDOW_SAMPLES)
+
+    time_values = df["time_s"].to_numpy()
+    raw_ec = df["ec"].to_numpy()
+    smooth_values = smoothed_ec.to_numpy()
+
+    candidate_peaks = find_candidate_peaks(smooth_values)
+    peak_indices = select_peaks(time_values, smooth_values, candidate_peaks)
+
+    # ✅ FIRST: define them
+    peak_times = time_values[peak_indices]
+    peak_ec = raw_ec[peak_indices]
+    peak_ratios = ec_to_ratio(peak_ec)
+
+    # ✅ THEN: remove first outlier
+    peak_times = peak_times[1:]
+    peak_ec = peak_ec[1:]
+    peak_ratios = peak_ratios[1:]
+
+    # Fit R(t) = k(t - TIME_START_S) + b
+    tau_peaks = peak_times - TIME_START_S
+    k, b = np.polyfit(tau_peaks, peak_ratios, 1)
+
+    t_fit = np.linspace(peak_times.min(), peak_times.max(), 500)
+    tau_fit = t_fit - TIME_START_S
+    r_fit = k * tau_fit + b
+
+    # Prevent negative ratios in forward EC model
+    r_fit_clipped = np.maximum(r_fit, 0)
+    ec_fit = ratio_to_ec(r_fit_clipped)
+
+    # Initial guesses (important for convergence)
+    L0 = max(peak_ratios)
+    k0 = 0.02
+    t0_0 = np.median(peak_times)
+
+    popt, _ = curve_fit(
+        logistic,
+        peak_times,
+        peak_ratios,
+        p0=[L0, k0, t0_0],
+        maxfev=10000
+    )
+
+    L_fit, k_fit, t0_fit = popt
+
+    r_sigmoid = logistic(t_fit, L_fit, k_fit, t0_fit)
+
+    print("\n=== Lab Calibration Shape ===")
+    print("EC(r) = 310*r^3 / (0.5^3 + r^3)")
+
+    print("\n=== Flight EC Scaling ===")
+    print(f"y = (EC - {EC_MIN_FLIGHT}) / ({EC_MAX_FLIGHT} - {EC_MIN_FLIGHT})")
+
+    print("\n=== Inverted Ratio Model ===")
+    print("R = ((0.5^3 * y) / (1 - y))^(1/3)")
+
+    print("\n=== Derived Ratio vs Time ===")
+    print(f"R(t) = {k:.7f}*(t - {TIME_START_S:.1f}) + {b:.7f}")
+    print(f"Equivalent: R(t) = {k:.7f}*t + {b - k * TIME_START_S:.7f}")
+
+    print("\n=== Forward EC Check ===")
+    print(
+        f"EC_model(t) = {EC_MIN_FLIGHT} + "
+        f"({EC_MAX_FLIGHT} - {EC_MIN_FLIGHT}) * "
+        f"R(t)^3 / (0.5^3 + R(t)^3)"
+    )
+
+    # Figure 1: EC data and peaks
+    fig1, ax1 = plt.subplots(figsize=(FIG_WIDTH, FIG_HEIGHT))
+
+    ax1.plot(time_values, raw_ec, color="#B41F8F", linewidth=0.9, alpha=0.6, label="Raw EC")
+    ax1.plot(time_values, smooth_values, color="#444444", linewidth=1.4, label="Smoothed EC")
+    ax1.scatter(peak_times, peak_ec, color="#DCA848", s=40, zorder=5, label="Detected EC Peaks")
+    ax1.plot(t_fit, ec_fit, color="orange", linewidth=2.5, label="EC Model from Derived R(t)")
+
+    add_event_markers(ax1)
+
+    ax1.set_xlim(TIME_START_S, TIME_END_S)
+    ax1.set_ylim(-100, 1400)
+    ax1.set_xlabel("Time Since Launch (s)")
+    ax1.set_ylabel("E.C. Sensor Reading (µS/cm)")
+    ax1.set_title("EC Peaks with Forward Model from Derived Soil:Water Ratio")
+    ax1.grid(True, linewidth=0.5, alpha=0.4)
+    ax1.legend()
+
+    # Figure 2: derived ratio vs time
+    fig2, ax2 = plt.subplots(figsize=(FIG_WIDTH, FIG_HEIGHT))
+
+    ax2.scatter(
+        peak_times,
+        peak_ratios,
+        color="#DCA848",
+        s=45,
+        zorder=5,
+        label="Derived R from EC Peaks",
+    )
+
+    #ax2.plot(
+        #t_fit,
+        #r_fit,
+        #color="blue",
+        #linewidth=2.5,
+        #label="Linear Fit to Derived R(t)",
+    #)
+
+    ax2.plot(
+        t_fit,
+        r_sigmoid,
+        color="green",
+        linewidth=2.5,
+        label="Sigmoid Fit (S-curve)"
+    )
+    add_event_markers(ax2)
+    
+    ax2.set_xlim(TIME_START_S, TIME_END_S)
+    ax2.set_xlabel("Time Since Launch (s)")
+    ax2.set_ylabel("Estimated Soil:Water Ratio, R")
+    ax2.set_title("Derived Soil:Water Ratio vs Time")
+    ax2.grid(True, linewidth=0.5, alpha=0.4)
+    ax2.legend()
+
+    plt.tight_layout()
+    plt.show()
+    L_fit, k_fit, t0_fit = popt
+
+    r_sigmoid = logistic(t_fit, L_fit, k_fit, t0_fit)
+
+    print("\n=== EC Sigmoid Model ===")
+    print(
+        f"EC(t) = {EC_MIN_FLIGHT} + "
+        f"({EC_MAX_FLIGHT} - {EC_MIN_FLIGHT}) * "
+        f"("
+        f"({L_fit:.6f} / (1 + exp(-{k_fit:.6f}*(t - {t0_fit:.6f}))))^{LAB_N}"
+        f") / "
+        f"("
+        f"{LAB_K}^{LAB_N} + "
+        f"({L_fit:.6f} / (1 + exp(-{k_fit:.6f}*(t - {t0_fit:.6f}))))^{LAB_N}"
+        f")"
+    )
+    print("\n=== Sigmoid Fit ===")
+    print(f"R(t) = {L_fit:.6f} / (1 + exp(-{k_fit:.6f}*(t - {t0_fit:.6f})))")
+
+
+
+
+if __name__ == "__main__":
+    main()

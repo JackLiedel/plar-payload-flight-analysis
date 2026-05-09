@@ -1,0 +1,185 @@
+# File: plot_roll_ec_phv_nitratev.py
+
+from pathlib import Path
+
+import pandas as pd
+import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+
+INPUT_FILE = Path(__file__).resolve().parent / "flight_log_huntsville_4_24.txt"
+
+TIME_START_S = 85.0
+TIME_END_S = 500.0
+
+PARACHUTE_DETACHMENT_S = 88.5
+MOTOR_ACTUATION_S = 99.5
+
+ROLL_COLOR = "#DCA848"
+EC_COLOR = "#4A7BD0"
+PH_V_COLOR = "#2E8B57"
+NITRATE_V_COLOR = "#8B3FBF"
+PARACHUTE_COLOR = "red"
+MOTOR_COLOR = "purple"
+
+
+def load_flight_data(file_path: Path) -> pd.DataFrame:
+    if not file_path.exists():
+        raise FileNotFoundError(
+            f"Input file not found:\n{file_path}\n\n"
+            "Put the data file in the same folder as this script or update INPUT_FILE."
+        )
+
+    df = pd.read_csv(file_path, low_memory=False)
+    df.columns = df.columns.str.strip()
+
+    required_columns = {"millis", "roll_deg", "ec", "ph_v", "nitrate_v"}
+    missing_columns = required_columns - set(df.columns)
+    if missing_columns:
+        missing = ", ".join(sorted(missing_columns))
+        raise ValueError(f"Missing required column(s): {missing}")
+
+    numeric_columns = ["millis", "roll_deg", "ec", "ph_v", "nitrate_v"]
+    for column in numeric_columns:
+        df[column] = pd.to_numeric(df[column], errors="coerce")
+
+    df = df.dropna(subset=numeric_columns).copy()
+    if df.empty:
+        raise ValueError("No valid roll/EC/pH voltage/nitrate voltage data found after cleaning.")
+
+    df = df.sort_values("millis").reset_index(drop=True)
+
+    first_millis = df["millis"].iloc[0]
+    df["time_s"] = (df["millis"] - first_millis) / 1000.0
+
+    return df
+
+
+def trim_time_window(df: pd.DataFrame, start_s: float, end_s: float) -> pd.DataFrame:
+    trimmed = df[(df["time_s"] >= start_s) & (df["time_s"] <= end_s)].copy().reset_index(drop=True)
+    if trimmed.empty:
+        raise ValueError(f"No data found in the requested window: {start_s} to {end_s} seconds.")
+    return trimmed
+
+
+def style_axis(axis: plt.Axes, color: str, label: str, side: str) -> None:
+    axis.set_ylabel(label, color=color)
+    axis.tick_params(axis="y", colors=color, labelsize=8)
+    axis.spines[side].set_color(color)
+
+
+def plot_roll_ec_phv_nitratev(df: pd.DataFrame, start_s: float, end_s: float) -> None:
+    fig, ax_roll = plt.subplots(figsize=(18, 8))
+    fig.subplots_adjust(right=0.82)
+
+    ax_ec = ax_roll.twinx()
+    ax_ph_v = ax_roll.twinx()
+    ax_nitrate_v = ax_roll.twinx()
+
+    ax_ph_v.spines["right"].set_position(("axes", 1.10))
+    ax_nitrate_v.spines["right"].set_position(("axes", 1.20))
+
+    roll_line = ax_roll.plot(
+        df["time_s"],
+        df["roll_deg"],
+        color=ROLL_COLOR,
+        linewidth=0.8,
+        label="Roll IMU (deg)",
+    )[0]
+
+    ec_line = ax_ec.plot(
+        df["time_s"],
+        df["ec"],
+        color=EC_COLOR,
+        linewidth=0.8,
+        label="E.C. Sensor",
+    )[0]
+
+    ph_v_line = ax_ph_v.plot(
+        df["time_s"],
+        df["ph_v"],
+        color=PH_V_COLOR,
+        linewidth=0.8,
+        label="pH Voltage (V)",
+    )[0]
+
+    nitrate_v_line = ax_nitrate_v.plot(
+        df["time_s"],
+        df["nitrate_v"],
+        color=NITRATE_V_COLOR,
+        linewidth=0.8,
+        label="Nitrate Voltage (V)",
+    )[0]
+
+    parachute_line = None
+    motor_line = None
+
+    if start_s <= PARACHUTE_DETACHMENT_S <= end_s:
+        ax_roll.axvline(
+            x=PARACHUTE_DETACHMENT_S,
+            color=PARACHUTE_COLOR,
+            linestyle="--",
+            linewidth=1.0,
+        )
+        parachute_line = Line2D(
+            [0],
+            [0],
+            color=PARACHUTE_COLOR,
+            linestyle="--",
+            linewidth=1.0,
+            label=f"Parachute Detachment (t={PARACHUTE_DETACHMENT_S:.1f} s)",
+        )
+
+    if start_s <= MOTOR_ACTUATION_S <= end_s:
+        ax_roll.axvline(
+            x=MOTOR_ACTUATION_S,
+            color=MOTOR_COLOR,
+            linestyle="--",
+            linewidth=1.0,
+        )
+        motor_line = Line2D(
+            [0],
+            [0],
+            color=MOTOR_COLOR,
+            linestyle="--",
+            linewidth=1.0,
+            label=f"Motor Actuation Begins (t={MOTOR_ACTUATION_S:.1f} s)",
+        )
+
+    ax_roll.set_xlim(start_s, end_s)
+    ax_roll.set_xlabel("Time Since Launch (s)", fontsize=9)
+    ax_roll.set_title(
+        f"Roll IMU vs E.C., pH Voltage, and Nitrate Voltage ({start_s:.0f}s to {end_s:.0f}s, Raw Data)",
+        fontsize=10,
+    )
+    ax_roll.grid(True, linewidth=0.5, alpha=0.4)
+
+    style_axis(ax_roll, ROLL_COLOR, "Roll IMU (deg)", "left")
+    style_axis(ax_ec, EC_COLOR, "E.C. Sensor Reading", "right")
+    style_axis(ax_ph_v, PH_V_COLOR, "pH Voltage (V)", "right")
+    style_axis(ax_nitrate_v, NITRATE_V_COLOR, "Nitrate Voltage (V)", "right")
+
+    legend_handles = [roll_line, ec_line, ph_v_line, nitrate_v_line]
+    if parachute_line is not None:
+        legend_handles.append(parachute_line)
+    if motor_line is not None:
+        legend_handles.append(motor_line)
+
+    ax_roll.legend(
+        handles=legend_handles,
+        loc="lower right",
+        fontsize=8,
+        frameon=True,
+    )
+
+    plt.show()
+    plt.close(fig)
+
+
+def main() -> None:
+    df = load_flight_data(INPUT_FILE)
+    df_window = trim_time_window(df, TIME_START_S, TIME_END_S)
+    plot_roll_ec_phv_nitratev(df_window, TIME_START_S, TIME_END_S)
+
+
+if __name__ == "__main__":
+    main()
